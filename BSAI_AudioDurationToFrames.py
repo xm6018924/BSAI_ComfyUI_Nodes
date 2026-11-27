@@ -127,13 +127,47 @@ class BSAI_AudioFramesToDuration:
         return (duration,)
 
 
+class GetAudioDuration:
+    """
+    读取 AUDIO 音频信息：时长（秒）、采样点数、采样率。
+
+    输入 audio: {"waveform": tensor, "sample_rate": int}
+    输出 duration(FLOAT, 秒) / samples(INT, 采样点数) / sample_rate(INT, Hz)
+    兼容新版 ComfyUI 工作流中 cnr_id=comfy-core 的同名 GetAudioDuration 节点。
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "audio": ("AUDIO", {"tooltip": "Audio clip to measure (waveform + sample_rate)"}),
+            }
+        }
+
+    RETURN_TYPES = ("FLOAT", "INT", "INT")
+    RETURN_NAMES = ("duration", "samples", "sample_rate")
+    FUNCTION = "get_duration"
+    CATEGORY = "BSAI/Audio"
+    OUTPUT_NODE = False
+
+    def get_duration(self, audio):
+        waveform = audio["waveform"]
+        sample_rate = int(audio["sample_rate"])
+        num_samples = int(waveform.shape[-1])
+        duration = num_samples / sample_rate if sample_rate > 0 else 0.0
+        print(f"[GetAudioDuration] samples: {num_samples}, sample_rate: {sample_rate}, duration: {duration:.3f}s")
+        return (duration, num_samples, sample_rate)
+
+
 # Node mappings for ComfyUI registration
 NODE_CLASS_MAPPINGS = {
     "BSAI_AudioDurationToFrames": BSAI_AudioDurationToFrames,
     "BSAI_AudioFramesToDuration": BSAI_AudioFramesToDuration,
+    "GetAudioDuration": GetAudioDuration,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
     "BSAI_AudioDurationToFrames": "BSAI Audio Duration To Frames",
     "BSAI_AudioFramesToDuration": "BSAI Audio Frames To Duration",
+    "GetAudioDuration": "Get Audio Duration",
 }
