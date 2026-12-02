@@ -29,10 +29,63 @@ try:
 except Exception:
     Gemma4ChatHandler = None
 
+try:
+    from llama_cpp.llama_chat_format import MTMDChatHandler
+except Exception:
+    MTMDChatHandler = None
+
 import tempfile
 import time
 from pathlib import Path
 from PIL import Image
+
+
+def _bsai_qwen_build_handler(handler_cls, family, mmproj_path, think):
+    """按家族参数构造 VL 视觉 handler；参数随 llama-cpp-python 版本不同，
+    分三级降级尝试（专用参数 → 去 thinking/推理开关 → 最小 MTMD 参数）。全部失败返回 None。"""
+    if handler_cls is None:
+        return None
+    base_kwargs = {"clip_model_path": mmproj_path, "verbose": False, "use_gpu": False}
+    family_kwargs = {}
+    if family in ("Qwen3.5-VL", "Qwen3.6-VL", "Qwen3.8-VL", "Gemma4"):
+        family_kwargs["enable_thinking"] = think
+    elif family == "Qwen3-VL":
+        family_kwargs["force_reasoning"] = think
+    # 第一级：家族参数 + 图像 token 约束
+    try:
+        return handler_cls(**base_kwargs, **family_kwargs, image_min_tokens=1024)
+    except Exception:
+        pass
+    # 第二级：去掉家族专属开关，保留图像 token 约束
+    try:
+        return handler_cls(**base_kwargs, image_min_tokens=1024)
+    except Exception:
+        pass
+    # 第三级：最小参数（MTMDChatHandler 等通用 handler 仅接受 clip/verbose/use_gpu）
+    try:
+        return handler_cls(**base_kwargs)
+    except Exception:
+        return None
+
+
+def _bsai_qwen_resolve_handler(family, mmproj_path, think):
+    """专用 VL handler 优先；缺失时降级通用 MTMDChatHandler；再不行返回 None，由上层退纯文本。
+    与 BSAI-MiniMAX-H3-Prompt / Prompt-Enhancer 的降级链保持一致。"""
+    preferred = None
+    if family in ("Qwen3.5-VL", "Qwen3.6-VL", "Qwen3.8-VL"):
+        preferred = Qwen35ChatHandler
+    elif family == "Qwen3-VL":
+        preferred = Qwen3VLChatHandler
+    elif family == "Gemma4":
+        preferred = Gemma4ChatHandler
+
+    handler = _bsai_qwen_build_handler(preferred, family, mmproj_path, think)
+    if handler is not None:
+        return handler
+    if preferred is not None:
+        print("[BSAI QwenLoader] 当前 llama-cpp-python 不含该家族专用视觉 handler，"
+              "已自动改用通用 MTMDChatHandler；若初始化仍失败将退纯文本模式。")
+    return _bsai_qwen_build_handler(MTMDChatHandler, family, mmproj_path, think)
 
 
 def _bsai_confine_comfy_path(path):
@@ -497,27 +550,12 @@ class _BSAI_QwenStorage:
 
         chat_handler = None
         if mmproj_path:
-            if family in ("Qwen3.5-VL", "Qwen3.6-VL", "Qwen3.8-VL"):
-                if Qwen35ChatHandler is None:
-                    raise RuntimeError("Current llama-cpp-python does not support Qwen35ChatHandler; please update llama-cpp-python.")
-                try:
-                    chat_handler = Qwen35ChatHandler(clip_model_path=mmproj_path, enable_thinking=think, verbose=False, use_gpu=False, image_min_tokens=1024)
-                except Exception:
-                    chat_handler = Qwen35ChatHandler(clip_model_path=mmproj_path, verbose=False, use_gpu=False, image_min_tokens=1024)
-            elif family == "Qwen3-VL":
-                if Qwen3VLChatHandler is None:
-                    raise RuntimeError("Current llama-cpp-python does not support Qwen3VLChatHandler; please update llama-cpp-python.")
-                try:
-                    chat_handler = Qwen3VLChatHandler(clip_model_path=mmproj_path, force_reasoning=think, verbose=False, use_gpu=False, image_min_tokens=1024)
-                except Exception:
-                    chat_handler = Qwen3VLChatHandler(clip_model_path=mmproj_path, verbose=False, use_gpu=False, image_min_tokens=1024)
-            elif family == "Gemma4":
-                if Gemma4ChatHandler is None:
-                    raise RuntimeError("Current llama-cpp-python does not support Gemma4ChatHandler; please update llama-cpp-python to >=0.3.36.")
-                try:
-                    chat_handler = Gemma4ChatHandler(clip_model_path=mmproj_path, enable_thinking=think, verbose=False, use_gpu=False, image_min_tokens=1024)
-                except Exception:
-                    chat_handler = Gemma4ChatHandler(clip_model_path=mmproj_path, verbose=False, use_gpu=False, image_min_tokens=1024)
+            chat_handler = _bsai_qwen_resolve_handler(family, mmproj_path, think)
+            if chat_handler is None:
+                # 专用与通用 MTMD handler 都不可用/初始化失败 → 放弃 mmproj 退纯文本，不再硬报错中断整图
+                print("[BSAI QwenLoader] 视觉 handler 不可用，mmproj 不加载，降级为纯文本模式；"
+                      "如需多模态请升级 llama-cpp-python 到支持 Qwen35/Qwen3VL/Gemma4 handler 的版本。")
+                mmproj_path = None
 
         llama_kwargs = {
             "model_path": model_path,
@@ -2164,9 +2202,22 @@ class BSAI_QwenMultimodalInference:
                           _BSAI_DeepSeekHTTPBackend)
         _TEXT_ONLY_BACKENDS = (_BSAI_FlintHTTPBackend, _BSAI_NemotronHTTPBackend)
 
-        if isinstance(llm, _HTTP_BACKENDS):
+        def _bsai_is_http_backend(model):
+            # 本插件自家后端类走 isinstance；跨插件兼容 BSAI-MiniMAX-H3-Prompt 的
+            # _BSAI_H3_HTTPBackend（不在本类元组内），用鸭子类型识别带管理器/路由
+            # 属性的 HTTP 仿 Llama 对象，避免 file:// 图片漏转 data URI 被引擎拒收。
+            if isinstance(model, _HTTP_BACKENDS):
+                return True
+            return hasattr(model, "_mgr") or hasattr(model, "engine")
+
+        def _bsai_is_text_only_backend(model):
+            if isinstance(model, _TEXT_ONLY_BACKENDS):
+                return True
+            return str(getattr(model, "engine", "")) in ("flint", "nemotron")
+
+        if _bsai_is_http_backend(llm):
             import base64 as _b64
-            text_only = isinstance(llm, _TEXT_ONLY_BACKENDS)
+            text_only = _bsai_is_text_only_backend(llm)
             converted = []
             for item in content_items:
                 if item.get("type") == "image_url":
