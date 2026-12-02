@@ -2186,12 +2186,15 @@ class BSAI_QwenMultimodalInference:
                     import logging as _lg
                     _lg.warning(f"[BSAI] audio_{idx} ASR transcription failed: {e}")
 
-        # Text prompt
+        # Text prompt. Order matters for OpenAI-compatible vision engines (NInfer /
+        # Strata / Nemotron): the main prompt text MUST come before the image_url
+        # items. Media-first content makes some engines drop the image, so the model
+        # answers as if the picture were blank.
         prompt_text = (text or "").strip()
         if not prompt_text and not content_items:
             raise ValueError("Input text and all image/video inputs cannot be empty at the same time.")
         if prompt_text:
-            content_items.append({"type": "text", "text": prompt_text})
+            content_items.insert(0, {"type": "text", "text": prompt_text})
 
         # All HTTP backends need local file:// image URLs converted to base64
         # data URLs (OpenAI-compatible servers cannot read local paths).
