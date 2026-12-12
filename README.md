@@ -31,7 +31,7 @@ pip install -r requirements.txt   # 可选依赖按需安装
 
 | 节点 / Node | 功能 / Function |
 |---|---|
-| **BSAI Qwen Model Loader** | 加载 Qwen3-VL / Qwen3.5-VL / Qwen3.6-VL / Qwen3.8-VL / Gemma4（GGUF），支持多模态视觉投影 / Load GGUF LLM with vision projection |
+| **BSAI Qwen Model Loader** | 加载 Qwen3-VL / Qwen3.5-VL / Qwen3.6-VL / Qwen3.8-VL / Qwen4-VL / Gemma4（GGUF），支持多模态视觉投影 / Load GGUF LLM with vision projection（Qwen4-VL = qwen4exp，需 llama.cpp b12977+ / llama-cpp-python 0.3.38+） |
 | **BSAI Qwen Prompt Inference** | 纯文本提示词推理，支持温度、top_p、top_k / Text prompt inference |
 | **BSAI Qwen Multimodal Inference** | 多模态推理：5 图 + 3 视频 + 3 音频输入；视频自动采样帧；音频默认本地 Whisper-large-v3 转写字幕（兼容所有模型），可切原生 input_audio（Omni 模型）/ Multimodal inference: 5 images + 3 videos + 3 audio inputs |
 | **BSAI Qwen Unload Model** | 卸载模型释放显存（默认推理后自动卸载）/ Unload model to free VRAM |
@@ -39,6 +39,74 @@ pip install -r requirements.txt   # 可选依赖按需安装
 | **BSAI Video Loader Plus** | 视频加载器：帧率、起止帧、缩放等 / Video loader with fps/range/scale |
 
 > 旧版节点 `MultiplePathsInputPlus` / `VideoLoaderPlus` 保留兼容（同功能）/ Legacy aliases kept for compatibility.
+
+**`output_style` 输出风格（2026-12-05 新增，两个 Qwen 推理节点）**
+
+长脚本（如 14 段分镜）在 `max_tokens=4096` 下只出 1–3 段，是因为模型把预算花在复述剧情和写解释上。
+现在两个推理节点末尾多一个 `output_style`（追加在参数表最后，老工作流的参数位置不受影响）：
+
+| 取值 | 行为 | 实测（8,882 字脚本 / 14 段 / max_tokens 4096） |
+|---|---|---|
+| 精简完整（推荐，默认） | 先完整保留 `[角色档案]/[道具档案]/[场景档案]` 三块（标题原样、逐条不删），再逐段输出；每个资产名**每次**出现都带 `（@图N）`；每条 ≤3 行 ≤120 字；全中文；禁表格 | 1,623 token，23 s，**C01–C14 + 10 项资产档案全到** |
+| 极简要点 | 同套硬约束，每条 ≤2 行 ≤80 字 | 625 token，31 s，**C01–C14 全到** |
+| 不加约束（原样） | 只用你自己的 system_prompt | 飘成英文长段落，12,288 token 仍未写完 |
+
+风格约束同时钉在 system 末尾、user **开头**（`_bsai_style_prefix`，声明"优先于下文任何相反要求"）与
+user 末尾三处——因为工作流自己的 `system_prompt`/`text` 里一句"每段 200 字以上"就足以把风格压回去，
+实测那样会写出 22,057 字符仍被截断。另外 Qwen4 后端在 `finish_reason=length` 时会自动续写最多 2 次再报截断告警，
+输出前还有 `_bsai_enforce_asset_index()` 兜底补漏写的 `（@图N）`（只在精简/极简两档生效）。
+
+对抗实测（故意让 system 要求"每段不少于 300 字、越详细越好"）：**1,361 token / 1,657 字符 / 51 s /
+C01–C14 全到 / 三块档案 8 项全带 @图N / 柳香如 36 处 36 处带索引 / finish=stop**。
+
+> 改了节点 Python 代码后需重启 ComfyUI 才生效。
+
+**`BSAI Strata Qwen4 HTTP (...@127.0.0.1:8086)`：.strata 档位后端（2026-12-07 新增）**
+
+Qwen4-35B-A3B 的 `.strata` 三档（Compact / Balanced / Ultra）跑的不是 llama.cpp，而是独立引擎
+`strata-q4-lite.exe`（Strata 0.2.26 的 q4_lite 组件，0.1.74）；HTTP 由 Strata Control 0.1.75.2 的
+`serve/server.py --config <run_config.json>` 提供，OpenAI 兼容口在 8086。Loader 里选到第 8 个后端后，
+多出 4 个控件（追加在参数表末尾，老工作流 widgets 不错位）：
+
+| 控件 | 取值 | 说明 |
+|---|---|---|
+| `strata_q4_model` | Auto / 目录名 | `models/LLM` 下带 `Qwen4-35B-A3B-{Tier}.strata` 的目录（自动匹配 `-abliterated` 变体） |
+| `strata_q4_tier` | Auto (按显存) / Compact / Balanced / Ultra | Auto：≥40 GB→Ultra，≥32 GB→Balanced，其余→Compact（25.6 GB 的 5090 Laptop = Compact） |
+| `strata_q4_ple` | Auto (Q8_0 优先) / PLE-Q4 / PLE-Q8_0 | PLE 表走内存；Q8_0 更准但占 21.8 GB RAM |
+| `strata_q4_mtp` | 开（推荐）/ 关 | 传 `qwen4_mtp` sidecar，由 Control 决定引擎是否真吃 `--mtp` |
+
+引擎与 Control 放插件目录：`engines\strata-q4-lite-0.1.74\`（含 cublas 13 / sm_120 支持）与
+`Strata-0.1.75\`（自带 python）。首次启用时 `StrataQ4Manager` 生成 `strata-q4-run-8086.json`
+并拉起 Control；端口上已有别人拉起的服务就只借用、绝不杀（`_adopted` 语义）。
+0.1.74 引擎还不读图：节点端遇到 `image_url` 会自动剥图降级为纯文本并打一行日志。
+
+**`BSAI Basalt HTTP (...@127.0.0.1:8087)`：Blackwell 专属引擎（2026-12-07 新增）**
+
+Basalt 0.7.1 是 Strata 的 fork，只吃**自有 `.basalt` 打包**（不是 `.gguf`，也不是 `.strata`），
+只在 Blackwell（sm_120）上跑；本机 5090 Laptop 正好是 sm_120。引擎 + 自带 venv 已装在
+`engines\basalt-0.7.1\`（`bin\basalt.exe` + `serve\server.py` + `python\`），由
+`basalt.exe serve --config <json> --python <venv>` 拉起，OpenAI 兼容口在 8087。
+
+| 控件 | 取值 | 说明 |
+|---|---|---|
+| `basalt_pack` | Auto / 相对路径 | `models/LLM` 下递归找到的所有 `*.basalt`（含子目录，显示为 `目录/文件.basalt`）；换包自动重启 8087 |
+| `basalt_kv` | Auto / int8 / fp16 / fp8 | Auto 按家族给默认：Qwen4、Qwen3.6、Qwen3.8-Flash-Next、Qwen3.8-27B = int8；Gemma4 / Hy4 = 16bit；DeepSeek / ERNIE = fp8 |
+| `basalt_ctx` | Auto (16384) / 8K…131072 | 写进 `engine.max-context`，上限 262144 |
+
+本地已有、且有官方 `.basalt` 包的家族（HF `jesdga/*-Basalt`）：
+
+| 本地模型 | 对应 basalt 包 | 体积 |
+|---|---|---|
+| Qwen4-35B-A3B | `Qwen4-35B-A3B-Basalt` | 32 GB（NVFP4，单包） |
+| Qwen3.8-Flash-Next | `Qwen3.8-Flash-Next-Basalt` | 70 GB（IQ1_S）～ 192 GB（Q8） |
+| Qwen3.6-35B-A3B | `Qwen3.6-35B-A3B-Basalt` | 22.6 GB（NVFP4） |
+| Qwen3.8-27B | `Qwen3.8-27B-Basalt` | 19.7 GB（QUASAR-NVFP4） |
+| Gemma 4 | `Gemma-4-Basalt` | 12B 13.4 GB / 26B-A4B 17.2 GB / 31B 24.3 GB |
+| DeepSeek-V4.1-Flash | `DeepSeek-V4.1-Flash-1017-Basalt` | 242–399 GB（24 GB 卡不现实） |
+
+`.basalt` 直接从 HF 下到 `ComfyUI/models/LLM/<任意子目录>/` 即可，节点下拉会自动出现。
+模型没下之前，后端能选但启动会明确报错（提示去哪下、下什么）。
+自检方式：`$env:BSAI_BASALT_MOCK=1` 会走 `--mock-engine`，无模型也能验证 8087 起停与 /v1 通路。
 
 #### OLLAMA 推理 / OLLAMA Inference
 

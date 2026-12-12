@@ -17,6 +17,28 @@ from dataclasses import dataclass, field
 from pydantic.json_schema import JsonSchemaValue
 
 
+def _release_http_engines():
+    """推理结束后停掉所有本地 HTTP LLM 引擎（Strata/Nemotron/NInfer 等）。
+
+    独立引擎进程常驻会占显存/内存，拖垮后续视频渲染。委托
+    strata_manager.stop_all_running_engines 停进程树 + 端口孤儿兜底 +
+    gc / CUDA 缓存回收；异常不抛。
+    """
+    try:
+        import importlib.util as _ilu
+        _p = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          "..", "BSAI-LLM-Strata", "strata_manager.py")
+        if not os.path.exists(_p):
+            return
+        _spec = _ilu.spec_from_file_location("bsai_strata_manager", _p)
+        _m = _ilu.module_from_spec(_spec)
+        _spec.loader.exec_module(_m)
+        if hasattr(_m, "stop_all_running_engines"):
+            _m.stop_all_running_engines(release_cache=True)
+    except Exception as e:
+        print(f"[BSAI_MultiImageVideoReverse] release_http_engines failed: {type(e).__name__}: {e}")
+
+
 def _mir_ninfer_model_list():
     """NInfer 模型下拉：models/LLM 下所有 *.ninfer 相对路径。"""
     try:
@@ -301,38 +323,47 @@ class BSAI_MultiImageVideoReverse:
 
         # ---- BSAI Strata HTTP backend (OpenAI-compatible) ----
         if str(backend).lower().startswith("bsai strata"):
-            return self._reverse_via_strata(
-                system, prompt, image1, image2, image3, image4, image5,
-                image6, image7, image8, image9, image10,
-                video1, video2, video3, video4, video5,
-                video_sample_interval, max_frames_per_video,
-                temperature, top_p, max_tokens,
-                quant_label=strata_quant,
-            )
+            try:
+                return self._reverse_via_strata(
+                    system, prompt, image1, image2, image3, image4, image5,
+                    image6, image7, image8, image9, image10,
+                    video1, video2, video3, video4, video5,
+                    video_sample_interval, max_frames_per_video,
+                    temperature, top_p, max_tokens,
+                    quant_label=strata_quant,
+                )
+            finally:
+                _release_http_engines()
 
         # ---- BSAI Nemotron HTTP backend (llama.cpp @8085) ----
         if str(backend).lower().startswith("bsai nemotron"):
-            return self._reverse_via_nemotron(
-                system=system, prompt=prompt,
-                image1=image1, image2=image2, image3=image3, image4=image4, image5=image5,
-                image6=image6, image7=image7, image8=image8, image9=image9, image10=image10,
-                video1=video1, video2=video2, video3=video3, video4=video4, video5=video5,
-                video_sample_interval=video_sample_interval,
-                max_frames_per_video=max_frames_per_video,
-                temperature=temperature, top_p=top_p, max_tokens=max_tokens,
-                model_path=nemotron_model,
-            )
+            try:
+                return self._reverse_via_nemotron(
+                    system=system, prompt=prompt,
+                    image1=image1, image2=image2, image3=image3, image4=image4, image5=image5,
+                    image6=image6, image7=image7, image8=image8, image9=image9, image10=image10,
+                    video1=video1, video2=video2, video3=video3, video4=video4, video5=video5,
+                    video_sample_interval=video_sample_interval,
+                    max_frames_per_video=max_frames_per_video,
+                    temperature=temperature, top_p=top_p, max_tokens=max_tokens,
+                    model_path=nemotron_model,
+                )
+            finally:
+                _release_http_engines()
 
         # ---- BSAI NInfer HTTP backend (AI蛮子 ninfer engine) ----
         if str(backend).lower().startswith("bsai ninfer"):
-            return self._reverse_via_ninfer(
-                system, prompt, image1, image2, image3, image4, image5,
-                image6, image7, image8, image9, image10,
-                video1, video2, video3, video4, video5,
-                video_sample_interval, max_frames_per_video,
-                temperature, top_p, max_tokens,
-                model_path=ninfer_model,
-            )
+            try:
+                return self._reverse_via_ninfer(
+                    system, prompt, image1, image2, image3, image4, image5,
+                    image6, image7, image8, image9, image10,
+                    video1, video2, video3, video4, video5,
+                    video_sample_interval, max_frames_per_video,
+                    temperature, top_p, max_tokens,
+                    model_path=ninfer_model,
+                )
+            finally:
+                _release_http_engines()
 
         # Determine the model to use
         if model == "custom" and custom_model:

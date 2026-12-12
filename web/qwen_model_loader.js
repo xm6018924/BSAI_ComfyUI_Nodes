@@ -20,6 +20,13 @@ const BACKEND_WIDGET_GROUPS = {
   "BSAI NInfer HTTP (local reverse @127.0.0.1:808x)": COMMON_WIDGETS.concat(["ninfer_model"]),
   "BSAI Flint HTTP (Flint-40B @127.0.0.1:8082)": COMMON_WIDGETS.concat(["flint_model"]),
   "BSAI DeepSeek HTTP (DeepSeek-V4.1-Flash @127.0.0.1:8083)": COMMON_WIDGETS.concat(["deepseek_model"]),
+  "BSAI Qwen4 HTTP (Qwen4-35B-A3B @127.0.0.1:8084)": COMMON_WIDGETS.concat(["qwen4_model"]),
+  "BSAI Strata Qwen4 HTTP (Qwen4-35B-A3B .strata @127.0.0.1:8086)": COMMON_WIDGETS.concat([
+    "strata_q4_model", "strata_q4_tier", "strata_q4_ple", "strata_q4_mtp",
+  ]),
+  "BSAI Basalt HTTP (任选 .basalt 包 · Blackwell 专属 @127.0.0.1:8087)": COMMON_WIDGETS.concat([
+    "basalt_pack", "basalt_kv", "basalt_ctx",
+  ]),
 };
 
 function setWidgetHidden(widget, hidden) {

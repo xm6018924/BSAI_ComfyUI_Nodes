@@ -5,6 +5,7 @@ import torch
 import numpy as np
 import gc
 import inspect
+import re
 from comfy.comfy_types import IO, ComfyNodeABC
 from comfy_api.latest import InputImpl
 import comfy.model_management as mm
@@ -23,6 +24,11 @@ try:
     from llama_cpp.llama_chat_format import Qwen35ChatHandler
 except Exception:
     Qwen35ChatHandler = None
+
+try:
+    from llama_cpp.llama_chat_format import Qwen4ChatHandler
+except Exception:
+    Qwen4ChatHandler = None
 
 try:
     from llama_cpp.llama_chat_format import Gemma4ChatHandler
@@ -47,7 +53,7 @@ def _bsai_qwen_build_handler(handler_cls, family, mmproj_path, think):
         return None
     base_kwargs = {"clip_model_path": mmproj_path, "verbose": False, "use_gpu": False}
     family_kwargs = {}
-    if family in ("Qwen3.5-VL", "Qwen3.6-VL", "Qwen3.8-VL", "Gemma4"):
+    if family in ("Qwen3.5-VL", "Qwen3.6-VL", "Qwen3.8-VL", "Qwen4-VL", "Gemma4"):
         family_kwargs["enable_thinking"] = think
     elif family == "Qwen3-VL":
         family_kwargs["force_reasoning"] = think
@@ -68,10 +74,61 @@ def _bsai_qwen_build_handler(handler_cls, family, mmproj_path, think):
         return None
 
 
+if MTMDChatHandler is not None:
+    class _BSAIQwen4MTMDHandler(MTMDChatHandler):
+        """Qwen4（qwen4exp）模板适配层。
+
+        Qwen4 的 GGUF 内置模板在 enable_thinking 未定义时默认 reasoning_effort='high'，
+        即使节点里关掉 thinking 也会先生成一整段思考。通用 MTMDChatHandler 不会往模板里
+        传 enable_thinking，所以这里在模板最前面显式 set 一次：关=off、开=high。
+        只对带 Qwen4 标记的模板生效，其它模型原样透传。
+        """
+
+        def __init__(self, clip_model_path, verbose=False, use_gpu=False, enable_thinking=False):
+            super().__init__(clip_model_path=clip_model_path, verbose=verbose, use_gpu=use_gpu)
+            self._bsai_enable_thinking = bool(enable_thinking)
+
+        def _get_chat_template(self, llama_model):
+            tpl = super()._get_chat_template(llama_model)
+            if "Qwen4 Jinja chat template" in tpl[:600] and "enable_thinking" in tpl:
+                flag = "true" if self._bsai_enable_thinking else "false"
+                return "{%% set enable_thinking = %s %%}" % flag + tpl
+            return tpl
+else:
+    _BSAIQwen4MTMDHandler = None
+
+
+def _bsai_qwen_build_qwen4_handler(mmproj_path, think):
+    """Qwen4 视觉 handler：有专用 Qwen4ChatHandler 用专用，否则用带模板适配的 MTMD。"""
+    if Qwen4ChatHandler is not None:
+        h = _bsai_qwen_build_handler(Qwen4ChatHandler, "Qwen4-VL", mmproj_path, think)
+        if h is not None:
+            return h
+    if _BSAIQwen4MTMDHandler is None:
+        return None
+    try:
+        return _BSAIQwen4MTMDHandler(clip_model_path=mmproj_path, verbose=False,
+                                      use_gpu=False, enable_thinking=bool(think))
+    except TypeError:
+        try:
+            return _BSAIQwen4MTMDHandler(mmproj_path, False, False)
+        except Exception:
+            return None
+    except Exception:
+        return None
+
+
 def _bsai_qwen_resolve_handler(family, mmproj_path, think):
     """专用 VL handler 优先；缺失时降级通用 MTMDChatHandler；再不行返回 None，由上层退纯文本。
     与 BSAI-MiniMAX-H3-Prompt / Prompt-Enhancer 的降级链保持一致。"""
     preferred = None
+    if family == "Qwen4-VL":
+        # Qwen4 GGUF（qwen4exp）视觉：专用 handler 优先，否则走带模板适配的通用 MTMD
+        # （本机 0.3.38 的 mtmd 已实测可读 qwen4 mmproj）。
+        handler = _bsai_qwen_build_qwen4_handler(mmproj_path, think)
+        if handler is not None:
+            return handler
+        return _bsai_qwen_build_handler(MTMDChatHandler, family, mmproj_path, think)
     if family in ("Qwen3.5-VL", "Qwen3.6-VL", "Qwen3.8-VL"):
         preferred = Qwen35ChatHandler
     elif family == "Qwen3-VL":
@@ -530,7 +587,7 @@ class _BSAI_QwenStorage:
         if not os.path.exists(model_path):
             raise FileNotFoundError(f"Model file not found: {model_path}")
 
-        if _bsai_check_mtp_layer(model_path):
+        if _bsai_check_mtp_layer(model_path) and not _bsai_build_supports_nextn():
             no_mtp_path = _bsai_strip_mtp_layer(model_path)
             if no_mtp_path and os.path.exists(no_mtp_path):
                 model_path = no_mtp_path
@@ -544,6 +601,12 @@ class _BSAI_QwenStorage:
                 raise FileNotFoundError(f"mmproj file not found: {mmproj_path}")
 
         family = config["family"]
+        # 老工作流常把 Qwen4 文件挂在 Qwen3.8-VL 家族下：以 GGUF 真实架构为准自动纠正，
+        # 这样不用改存档也能吃到 Qwen4 的模板（thinking off/on）适配。
+        _arch = _bsai_gguf_architecture(model_path)
+        if _arch == "qwen4exp" and family != "Qwen4-VL":
+            print(f"[BSAI QwenLoader] 检测到 qwen4exp 架构，model_family 由 {family} 自动按 Qwen4-VL 处理。")
+            family = "Qwen4-VL"
         think = config.get("think", False)
         n_ctx = int(config.get("n_ctx", 8192))
         n_gpu_layers = int(config.get("n_gpu_layers", -1))
@@ -554,7 +617,8 @@ class _BSAI_QwenStorage:
             if chat_handler is None:
                 # 专用与通用 MTMD handler 都不可用/初始化失败 → 放弃 mmproj 退纯文本，不再硬报错中断整图
                 print("[BSAI QwenLoader] 视觉 handler 不可用，mmproj 不加载，降级为纯文本模式；"
-                      "如需多模态请升级 llama-cpp-python 到支持 Qwen35/Qwen3VL/Gemma4 handler 的版本。")
+                      "如需多模态请升级 llama-cpp-python 到支持 Qwen4/Qwen35/Qwen3VL/Gemma4 handler 的版本"
+                      "（本机 0.3.38 自带通用 MTMD handler，Qwen4 mmproj 可正常使用）。")
                 mmproj_path = None
 
         llama_kwargs = {
@@ -661,6 +725,46 @@ def _bsai_flint_model_list():
         return []
 
 
+def _bsai_keep_or_auto(value, options, widget_name, auto_label="(Auto — first model found)"):
+    """下拉值仍在列表里就原样返回；否则回退 Auto 并告警（不抛异常）。"""
+    text = "" if value is None else str(value)
+    if text.startswith("(Auto"):
+        return text or auto_label
+    if text in (options or []):
+        return text
+    # 旧工作流里的失效值：静默回退，不再每次执行都刷告警（排查时设 BSAI_DEBUG_WIDGET_WARN=1）
+    if os.environ.get("BSAI_DEBUG_WIDGET_WARN", "") == "1":
+        print(f"[BSAI] {widget_name}='{text}' 已不在可选列表，本次自动回退为 {auto_label}。")
+    return auto_label
+
+
+def _bsai_qwen4_model_list():
+    """Qwen4 模型下拉：models/LLM 下所有 Qwen4 主模型（排除 mmproj 与 00002 分片）。"""
+    try:
+        _m = _bsai_load_strata_manager()
+        return [rel for rel, _abs in _m.Qwen4Manager.list_models()]
+    except Exception:
+        return []
+
+
+def _bsai_strata_q4_pack_list():
+    """Qwen4 .strata 版下拉：models/LLM 下带 Qwen4-35B-A3B-{Tier}.strata 的目录。"""
+    try:
+        _m = _bsai_load_strata_manager()
+        return [name for name, _dir in _m.StrataQ4Manager.list_packs()]
+    except Exception:
+        return []
+
+
+def _bsai_basalt_pack_list():
+    """Basalt 下拉：models/LLM 下所有 *.basalt（含子目录，rel 用 / 分隔）。"""
+    try:
+        _m = _bsai_load_strata_manager()
+        return [rel for rel, _abs in _m.BasaltManager.list_packs()]
+    except Exception:
+        return []
+
+
 def _bsai_deepseek_model_list():
     """DeepSeek-V4.1-Flash 模型下拉：models/LLM/DeepSeek 下已存在的 build
     (按 shard 文件名识别 IQ2_XXS / IQ2_XS / IQ1_M / UD-Q8_K_XL)。"""
@@ -713,6 +817,94 @@ def _bsai_load_strata_manager():
         _sys.modules.pop(_mod_name, None)
         raise
     return _m
+
+
+_BSAI_NEXTN_SUPPORT = None
+
+
+def _bsai_build_supports_nextn():
+    """当前 llama-cpp-python 的 llama.dll 是否认识 nextn/MTP 层（b12977+ 引擎）。
+
+    0.3.36 时代的构建缺 llama.cpp 的 nextn 修复，必须把 MTP 层剥掉才能加载；
+    0.3.38（本机 12-07 构建，qwen4exp/qwen3next 引擎）已能直接带 MTP 层加载，
+    再剥一次只会白拷一份几十 GB 的 -noMTP.gguf。这里读一次 dll 里的符号判断，
+    结果缓存；判断不出来时按旧行为（剥层）保守处理。
+    """
+    global _BSAI_NEXTN_SUPPORT
+    if _BSAI_NEXTN_SUPPORT is not None:
+        return _BSAI_NEXTN_SUPPORT
+    ok = False
+    try:
+        import llama_cpp as _lc
+        pkg = os.path.dirname(_lc.__file__)
+        candidates = [
+            os.path.join(pkg, "lib", "llama.dll"),
+            os.path.join(os.path.dirname(pkg), "bin", "llama.dll"),
+        ]
+        for dll in candidates:
+            if os.path.exists(dll):
+                with open(dll, "rb") as f:
+                    ok = b"nextn" in f.read()
+                break
+    except Exception:
+        ok = False
+    _BSAI_NEXTN_SUPPORT = ok
+    if ok:
+        print("[BSAI QwenLoader] 当前 llama.cpp 引擎支持 nextn/MTP 层，跳过 MTP 预剥离（不再生成 -noMTP 副本）。")
+    return ok
+
+
+_BSAI_ARCH_CACHE = {}
+
+
+def _bsai_gguf_architecture(model_path):
+    """读 GGUF 头里的 general.architecture（如 qwen4exp / qwen35moe），带缓存。
+
+    用途：老工作流的 model_family 还写着 Qwen3.8-VL，但实际加载的是 Qwen4 文件时，
+    自动按 Qwen4-VL 走，避免 thinking 开关失效、模板按 Qwen3 处理。
+    """
+    import struct as _struct
+    try:
+        st = os.stat(model_path)
+        cache_key = (os.path.abspath(model_path), st.st_size, int(st.st_mtime))
+    except Exception:
+        return ""
+    if cache_key in _BSAI_ARCH_CACHE:
+        return _BSAI_ARCH_CACHE[cache_key]
+
+    type_size = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+    arch = ""
+    try:
+        with open(model_path, "rb") as f:
+            if _struct.unpack("<I", f.read(4))[0] != 0x46554747:
+                return ""
+            f.read(4)  # version
+            f.read(8)  # tensor_count
+            kv_count = _struct.unpack("<Q", f.read(8))[0]
+            for _ in range(min(kv_count, 512)):
+                klen = _struct.unpack("<Q", f.read(8))[0]
+                key = f.read(klen).decode("utf-8", errors="replace")
+                vtype = _struct.unpack("<I", f.read(4))[0]
+                if key == "general.architecture" and vtype == 8:
+                    slen = _struct.unpack("<Q", f.read(8))[0]
+                    arch = f.read(slen).decode("utf-8", errors="replace")
+                    break
+                if vtype == 8:
+                    f.seek(_struct.unpack("<Q", f.read(8))[0], 1)
+                elif vtype == 9:
+                    atype = _struct.unpack("<I", f.read(4))[0]
+                    alen = _struct.unpack("<Q", f.read(8))[0]
+                    if atype == 8:
+                        for _ in range(alen):
+                            f.seek(_struct.unpack("<Q", f.read(8))[0], 1)
+                    else:
+                        f.seek(type_size.get(atype, 1) * alen, 1)
+                else:
+                    f.seek(type_size.get(vtype, 1), 1)
+    except Exception:
+        arch = ""
+    _BSAI_ARCH_CACHE[cache_key] = arch
+    return arch
 
 
 def _bsai_check_mtp_layer(model_path):
@@ -935,6 +1127,143 @@ def _bsai_normalize_seed(seed_value):
     return seed_value
 
 
+# 输出风格：直接压住"啰嗦"，同时用硬约束保证条目不漏。
+# 起因：14 段分镜脚本在 max_tokens=4096 下只出 1-3 段，模型把预算花在复述剧情、写解释上。
+BSAI_OUTPUT_STYLES = ["精简完整（推荐）", "极简要点", "不加约束（原样）"]
+
+def _bsai_style_rules(max_lines, max_chars):
+    """同一套硬约束，只改每条的行数/字数上限。极简和精简共用，避免"极简"被理解成
+    可以写表格、写英文——实测放开这些约束就会飘回长英文段落。"""
+    return (
+        "\n\n【输出风格·必须遵守。若系统提示词或下面任务文字里有相反要求"
+        "（例如要求“详细”“展开”“每段 200 字以上”），一律以本节为准】"
+        "\n0. 先出全局档案：输入里若有 [角色档案]/[道具档案]/[场景档案]（或同义的全局定义段），"
+        "必须按原小标题、原顺序**完整**输出这三块，放在最前面。"
+        "**三个小标题本身要原样写出来**（[角色档案]：、[道具档案]：、[场景档案]：），"
+        "不能省掉标题只留条目。每个角色/道具/场景占一行，**名字在前、索引在后**，"
+        "统一写成「柳香如（@图1）：银白齐肩短发…」（不要写成「@图1 柳香如：…」），"
+        "关键外观特征照抄，一个都不许删、不许合并、不许只写“同上”。"
+        "全局档案不受下面每条字数上限约束（可在上限的 3 倍内）。全局档案之后，再逐段输出 C01…到最后一个。"
+        "\n1. 只输出正文：禁止开场白、复述输入、分析、总结、结语，也不要写“以上”。"
+        "\n2. 严格按输入里的编号逐条输出（C01、C02… 直到最后一个），一个都不能少；"
+        "不得合并、跳号、用“同上”或省略号代替。"
+        f"\n3. 分段每条最多 {max_lines} 行、最多 {max_chars} 字，只保留可执行信息"
+        "（镜头、动作、台词、音效、参数）。"
+        "\n4. 全篇中文，除专有名词外不得出现英文；禁止输出英文段落。"
+        "\n5. 禁止 Markdown 表格、禁止分点解释、禁止把原文再抄一遍；同一信息只说一次。"
+        "\n6. 资产名一律带索引：**每一个**角色、道具、场景的名称，**每一次**出现后面都要紧跟"
+        "「（@图N）」，不是只在首次出现时写。同一段、同一句话里第二次提到也要再带一次"
+        "（例：「柳香如（@图1）…柳香如（@图1）展开黑盒（@图5）」），不许因为前面写过就省略。"
+        "统一写成「柳香如（@图1）」的名字在前写法，"
+        "不要写「@图1 柳香如」这类前缀写法。示例：柳香如（@图1）、白凛（@图2）、灯管（@图4）、"
+        "黑盒LED舞台（@图7）。索引只取输入档案里给出的对应关系；输入没给索引的实体，原样书写、不要编造。"
+        "\n7. 输出前自检一遍：全局档案每一条都带 @图N 了吗？正文里每个资产名后面都有（@图N）了吗？"
+        "有遗漏就补上再输出。")
+
+
+def _bsai_style_hint(max_lines, max_chars):
+    return (f"\n\n——\n输出要求：先完整给出 [角色档案]/[道具档案]/[场景档案] 三块（逐条不删，每条带 @图N），"
+            f"再按编号从第一段到最后一段全部写出，不漏不并；"
+            f"每一个资产名每一次出现都要紧跟索引，写成「柳香如（@图1）」，不许漏；"
+            f"分段每条 ≤{max_lines} 行 ≤{max_chars} 字；全中文，不写英文；不要表格、不要解释和总结。")
+
+
+_BSAI_STYLE_SUFFIX = {
+    "精简完整（推荐）": _bsai_style_rules(3, 120),
+    "极简要点": _bsai_style_rules(2, 80),
+    "不加约束（原样）": "",
+}
+
+# 用户消息末尾再钉一遍：这类模型对 system 里的风格指令服从度一般，
+# 放在 user 末尾（离生成最近）才压得住"越写越详细"的惯性。
+_BSAI_STYLE_USER_HINT = {
+    "精简完整（推荐）": _bsai_style_hint(3, 120),
+    "极简要点": _bsai_style_hint(2, 80),
+    "不加约束（原样）": "",
+}
+
+
+def _bsai_apply_output_style(system_text, output_style):
+    """把风格约束拼到系统提示词末尾；不认识的取值按“不加约束”处理。"""
+    suffix = _BSAI_STYLE_SUFFIX.get(str(output_style or "").strip(), "")
+    base = (system_text or "").strip()
+    if not suffix:
+        return base
+    return (base + suffix) if base else suffix.strip()
+
+
+def _bsai_style_user_hint(output_style, user_text):
+    """把同一套风格要求钉到用户消息末尾。"""
+    hint = _BSAI_STYLE_USER_HINT.get(str(output_style or "").strip(), "")
+    if not hint:
+        return user_text
+    return (user_text or "") + hint
+
+
+def _bsai_style_prefix(output_style):
+    """放在用户消息最前面的硬格式块。
+
+    实测：只把风格写在 system 末尾时，用户自己那句"详细点/每段 300 字"会把风格压回去，
+    模型照样写出 2 万字。这里在 user 开头再压一遍，并明确"与下文冲突以本节为准"。
+    """
+    style = str(output_style or "").strip()
+    if style == "精简完整（推荐）":
+        return ("【硬性输出格式（优先于下文任何相反要求，例如“详细”“每段 200 字以上”）】\n"
+                "- 先原样输出 [角色档案]：/[道具档案]：/[场景档案]：三块标题与全部条目，一条不删。\n"
+                "- 再逐段输出 C01…到最后一个，每段 1 行、不超过 120 字，只写镜头/动作/台词/音效。\n"
+                "- 每个资产名写成「名字（@图N）」，每次出现都要带。\n"
+                "- 总输出不超过 3000 字；不写开场白、解释、总结、表格、英文。\n\n---\n")
+    if style == "极简要点":
+        return ("【硬性输出格式（优先于下文任何相反要求）】\n"
+                "- 先给 [角色档案]：/[道具档案]：/[场景档案]：三块，每条一行带 @图N。\n"
+                "- 再逐段 C01…到最后，每段 1 行、不超过 80 字。\n"
+                "- 资产名写成「名字（@图N）」，每次出现都带。\n"
+                "- 总输出不超过 2000 字；不写解释、表格、英文。\n\n---\n")
+    return ""
+
+
+def _bsai_enforce_asset_index(text):
+    """确定性兜底：把漏了索引的资产名补成「名字（@图N）」。
+
+    索引表直接从模型自己输出的档案行 `- 名字（@图N）：特征` 里解析，不猜。
+    模型经常同一段第二次提到就偷懒（实测 C03 里第二个"柳香如"没带索引），
+    纯靠提示词做不到 100%，这里补最后一道。
+    """
+    if not text:
+        return text
+    mapping = {}
+    for line in text.splitlines():
+        m = re.match(r"\s*[-*•·]?\s*([\u4e00-\u9fa5A-Za-z0-9]{1,12})（@图(\d+)）[：:]", line)
+        if m:
+            mapping.setdefault(m.group(1), m.group(2))
+    if not mapping:
+        return text
+
+    names = sorted(mapping, key=len, reverse=True)
+    out = text
+    added = 0
+    for name in names:
+        idx = mapping[name]
+        longer_rest = [n[len(name):] for n in names if n != name and n.startswith(name)]
+
+        def _rep(m, name=name, idx=idx, longer_rest=longer_rest):
+            nonlocal added
+            start = m.start() + len(m.group(0)) - len(name)
+            tail = out[start + len(name):]
+            if tail.startswith("（@图") or tail.startswith("(@图"):
+                return m.group(0)
+            for rest in longer_rest:      # 当前其实是更长的资产名（如 黑盒LED舞台）
+                if tail.startswith(rest):
+                    return m.group(0)
+            added += 1
+            return m.group(0) + f"（@图{idx}）"
+
+        out = re.sub(re.escape(name), _rep, out)
+    if added:
+        print(f"[BSAI] 资产索引兜底：补全 {added} 处漏写的（@图N）")
+    return out
+
+
 def _bsai_reset_llm_state(llm):
     try:
         ctx = getattr(llm, "_ctx", None)
@@ -1108,7 +1437,12 @@ class _BSAI_NInferHTTPBackend:
             s.close()
 
     def close(self):
-        pass
+        try:
+            mgr = self._manager()
+            if mgr is not None:
+                mgr.stop()
+        except Exception as e:
+            print(f"[BSAI] backend close: engine stop failed: {e}")
 
 
 # BSAI Flint HTTP backend: same Llama-mimicking interface, routed to the
@@ -1170,7 +1504,443 @@ class _BSAI_FlintHTTPBackend:
             s.close()
 
     def close(self):
-        pass
+        try:
+            mgr = self._manager()
+            if mgr is not None:
+                mgr.stop()
+        except Exception as e:
+            print(f"[BSAI] backend close: engine stop failed: {e}")
+
+
+# BSAI Qwen4 HTTP backend: same Llama-mimicking interface, routed to the local
+# Qwen4-35B-A3B engine (llama.cpp b12977+, OpenAI-compatible @8084, MTP on).
+# Auto-started by Qwen4Manager inside BSAI-LLM-Strata/strata_manager.py.
+# ---------------------------------------------------------------------------
+class _BSAI_Qwen4HTTPBackend:
+    """Mimics the subset of Llama used by BSAI_QwenPromptInference, routed to
+    the local Qwen4-35B-A3B engine (llama.cpp, OpenAI-compatible @8084)."""
+
+    def __init__(self, n_ctx=32768, quant_label=None,
+                 qwen4_model="(Auto — first model found)", enable_thinking=False):
+        self.n_ctx = n_ctx
+        self.quant_label = quant_label
+        self.qwen4_model = None if str(qwen4_model).startswith("(Auto") else str(qwen4_model)
+        self.enable_thinking = bool(enable_thinking)
+        self._mgr = None
+
+    def _manager(self):
+        if self._mgr is None:
+            self._mgr = _bsai_load_strata_manager().Qwen4Manager
+        return self._mgr
+
+    def create_chat_completion(self, messages=None, **kwargs):
+        mgr = self._manager()
+        ok, msg = mgr.ensure_running(model_path=self.qwen4_model, n_ctx=self.n_ctx)
+        if not ok:
+            raise ConnectionError(f"Qwen4 engine failed to start: {msg}")
+        import json as _json
+        import socket as _sk, http.client as _hc
+        from urllib.parse import urlparse as _up
+
+        base_messages = list(messages or [])
+        payload = {
+            "messages": base_messages,
+            "max_tokens": kwargs.get("max_tokens", 4096),
+            "temperature": kwargs.get("temperature", 0.7),
+            "top_p": kwargs.get("top_p", 0.9),
+            "stream": False,
+        }
+        mids = mgr.models()
+        payload["model"] = mids[0] if mids else "Qwen4-35B-A3B"
+        if not self.enable_thinking:
+            # Qwen4 模板支持 enable_thinking；关掉才会直接出正文，
+            # 否则思考段可能吃满 max_tokens、content 为空。
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+        u = _up(mgr.base_url())
+        base_tokens = int(kwargs.get("max_tokens", 4096) or 0)
+
+        def _post(body_payload):
+            data = _json.dumps(body_payload).encode("utf-8")
+            s = _sk.socket(_sk.AF_INET, _sk.SOCK_STREAM)
+            s.settimeout(900); s.setblocking(True)
+            s.connect((u.hostname, u.port or 80))
+            try:
+                conn = _hc.HTTPConnection(u.hostname, u.port or 80, timeout=900)
+                conn.sock = s
+                conn.request("POST", u.path + "/chat/completions", body=data,
+                             headers={"Content-Type": "application/json"})
+                return _json.loads(conn.getresponse().read().decode("utf-8", "replace"))
+            finally:
+                s.close()
+
+        def _post_guarded(body_payload):
+            """引擎被外部关掉/崩溃时，socket 会被对端 RST（WinError 10054）。
+            这里先诊断+必要时重启，再重试一次，避免直接把 ConnectionResetError 抛给用户。"""
+            last = None
+            for attempt in (1, 2):
+                try:
+                    return _post(body_payload)
+                except (_sk.error, ConnectionResetError, ConnectionAbortedError,
+                        _hc.RemoteDisconnected) as e:
+                    last = e
+                    if isinstance(e, _sk.timeout):
+                        raise
+                    print(f"[BSAI] Qwen4 连接中断（{type(e).__name__}: {e}，第 {attempt} 次）")
+                    if attempt == 2:
+                        break
+                    alive = False
+                    try:
+                        alive = bool(mgr.health(timeout=2.0).get("ok"))
+                    except Exception:
+                        alive = False
+                    if not alive:
+                        print("[BSAI] 引擎已不在（可能被关闭或崩溃），自动重启后重试…")
+                        try:
+                            mgr._proc = None
+                            ok2, msg2 = mgr.ensure_running(model_path=self.qwen4_model, n_ctx=self.n_ctx)
+                            print(f"[BSAI] 引擎重启: {ok2} {msg2}")
+                            if not ok2:
+                                break
+                        except Exception as e2:
+                            print(f"[BSAI] 引擎重启异常: {e2}")
+                            break
+                    else:
+                        print("[BSAI] 引擎仍在运行，握手重试…")
+                    time.sleep(1.5)
+            raise RuntimeError(
+                "Qwen4 引擎在生成过程中断开了连接（原始错误: %s）。\n"
+                "常见原因：①引擎进程被别的脚本/窗口关掉 ②显存不足导致引擎崩溃 "
+                "③同一台机器上有多个 ComfyUI 会话抢同一个 8084 引擎，其中一方退出时把它带走了。\n"
+                "排查：看 custom_nodes/BSAI-LLM-Strata/qwen4-startup.log 末尾有没有 CUDA/OOM/abort；"
+                "确认没有第二个进程在管 8084。" % last)
+
+        resp = _post_guarded(payload)
+
+        # 截断自动续写：llama-server 在 max_tokens 用完时只回 finish_reason=length，
+        # 节点拿到的是半截正文，下游按段拆分就会静默少几段。这里带最多两次"接着写"
+        # 的续写，把正文拼完整；仍不够再吼出来让人调 max_tokens。
+        parts = []
+        total_completion = 0
+        rounds = 0
+        while True:
+            ch = (resp.get("choices") or [{}])[0]
+            msgd = ch.get("message") or {}
+            content = msgd.get("content") or ""
+            parts.append(content)
+            total_completion += int((resp.get("usage") or {}).get("completion_tokens") or 0)
+            fr = ch.get("finish_reason")
+            if fr != "length" or not content:
+                break
+            # 上下文余量不够就别续了，否则只会得到服务器错误
+            spent = total_completion + int((resp.get("usage") or {}).get("prompt_tokens") or 0)
+            if rounds >= 2 or spent > int(self.n_ctx or 32768) * 0.9:
+                break
+            rounds += 1
+            print(f"[BSAI] Qwen4 输出到 max_tokens 上界，自动续写第 {rounds} 次 "
+                  f"（已 {total_completion} token / {sum(len(p) for p in parts)} 字符）")
+            payload["messages"] = base_messages + [
+                {"role": "assistant", "content": "\n".join(parts)},
+                {"role": "user", "content": "继续：紧接上面被打断的地方往下写，不要重复已写内容，"
+                                            "不要写解释或总结，直接续正文。"},
+            ]
+            payload["max_tokens"] = base_tokens
+            resp = _post_guarded(payload)
+
+        if rounds:
+            merged = "\n".join([p for p in parts if p])
+            ch = (resp.get("choices") or [{}])[0]
+            ch["message"] = dict(ch.get("message") or {}, content=merged)
+            ch["finish_reason"] = ch.get("finish_reason") or "stop"
+            resp["choices"] = [ch] + (resp.get("choices") or [])[1:]
+            resp["usage"] = dict(resp.get("usage") or {}, completion_tokens=total_completion)
+
+        try:
+            ch = (resp.get("choices") or [{}])[0]
+            if ch.get("finish_reason") == "length":
+                body_len = len((ch.get("message") or {}).get("content") or "")
+                print(f"[BSAI] 警告: Qwen4 续写后仍被截断（共 {total_completion} token，正文 {body_len} 字符）。"
+                      "请提高本节点 max_tokens/context_length，或把 output_style 调成「精简完整」。")
+        except Exception:
+            pass
+        return resp
+
+    def close(self):
+        try:
+            mgr = self._manager()
+            if mgr is not None:
+                mgr.stop()
+        except Exception as e:
+            print(f"[BSAI] backend close: engine stop failed: {e}")
+
+
+# BSAI Strata-Qwen4 HTTP backend: the .strata 版（Compact/Balanced/Ultra +
+# strata-q4-lite），由 Strata Control 的 serve/server.py 在 127.0.0.1:8086 上服务。
+# 和 8084 的 GGUF + llama.cpp 是两条独立链路，可同时存在（显存够的话）。
+# 目前引擎还不读图片（--features 没有 vision=1），所以遇到 image_url 会
+# 剥掉图片、保留文字，并打一行日志，避免整个节点因为 400 直接失败。
+# ---------------------------------------------------------------------------
+def _bsai_basalt_vision_mode(value=None):
+    """Basalt 视觉模式：默认 dynamic（编码器按请求借 expert cache，静止不占显存）。
+    想关掉设 BSAI_BASALT_VISION=off；也可给 cpu 或 GPU 序号。"""
+    if value is None or value is False or value == "":
+        value = os.environ.get("BSAI_BASALT_VISION", "dynamic")
+    if value is True:
+        return "dynamic"
+    s = str(value).strip()
+    return s or "dynamic"
+
+
+def _bsai_messages_have_images(messages):
+    for m in messages or []:
+        if not isinstance(m, dict):
+            continue
+        c = m.get("content")
+        if isinstance(c, list):
+            for p in c:
+                if isinstance(p, dict) and p.get("type") in ("image_url", "image", "input_image"):
+                    return True
+    return False
+
+
+class _BSAI_BasaltHTTPBackend:
+    """Mimics the subset of Llama used by BSAI_QwenPromptInference, routed to
+    the local Basalt engine (Blackwell sm_120, own .basalt packs, @8087)."""
+
+    def __init__(self, n_ctx=16384, pack=None, kv="Auto", vision="dynamic",
+                 enable_thinking=False):
+        self.n_ctx = n_ctx
+        self.pack = pack
+        self.kv = kv or "Auto"
+        # 传 True/False 也行：True -> dynamic，False -> off
+        self.vision = "off" if vision is False else _bsai_basalt_vision_mode(vision)
+        self.enable_thinking = bool(enable_thinking)
+        self._mgr = None
+
+    def _manager(self):
+        if self._mgr is None:
+            self._mgr = _bsai_load_strata_manager().BasaltManager
+        return self._mgr
+
+    def create_chat_completion(self, messages=None, **kwargs):
+        mgr = self._manager()
+        ok, msg = mgr.ensure_running(model_label=self.pack, ctx=self.n_ctx,
+                                     kv=self.kv, vision=self.vision)
+        if not ok:
+            raise ConnectionError(f"Basalt engine failed to start: {msg}")
+        import json as _json
+        import socket as _sk, http.client as _hc
+        from urllib.parse import urlparse as _up
+
+        payload = {
+            "messages": list(messages or []),
+            "max_tokens": kwargs.get("max_tokens", 4096),
+            "temperature": kwargs.get("temperature", 0.7),
+            "top_p": kwargs.get("top_p", 0.9),
+            "stream": False,
+        }
+        if kwargs.get("top_k"):
+            payload["top_k"] = kwargs.get("top_k")
+        mids = mgr.models()
+        payload["model"] = mids[0] if mids else "basalt-local"
+        if not self.enable_thinking:
+            payload["reasoning_effort"] = "none"
+
+        u = _up(mgr.base_url())
+
+        def _post(body_payload):
+            data = _json.dumps(body_payload).encode("utf-8")
+            s = _sk.socket(_sk.AF_INET, _sk.SOCK_STREAM)
+            s.settimeout(1800)
+            s.setblocking(True)
+            s.connect((u.hostname, u.port or 80))
+            try:
+                conn = _hc.HTTPConnection(u.hostname, u.port or 80, timeout=1800)
+                conn.sock = s
+                conn.request("POST", u.path + "/chat/completions", body=data,
+                             headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                raw = resp.read().decode("utf-8", "replace")
+                if resp.status >= 400:
+                    raise RuntimeError(f"Basalt HTTP {resp.status}: {raw[:300]}")
+                return _json.loads(raw)
+            finally:
+                s.close()
+
+        try:
+            return _post(payload)
+        except RuntimeError as e:
+            if "reasoning_effort" in str(e) and "reasoning_effort" in payload:
+                payload.pop("reasoning_effort", None)
+                print("[BSAI] Basalt：服务端不认 reasoning_effort，去掉该参数重试")
+                return _post(payload)
+            # 引擎是文本模式起的（images=off），这条请求带图：切到 dynamic 重起一次再发
+            if "without image input" in str(e) and _bsai_messages_have_images(payload.get("messages")):
+                if str(self.vision).lower() in ("off", "0", "false", "none", ""):
+                    self.vision = "dynamic"
+                print(f"[BSAI] Basalt：引擎未开视觉，按 vision={self.vision} 重启后重试")
+                ok, msg = mgr.ensure_running(model_label=self.pack, ctx=self.n_ctx,
+                                             kv=self.kv, vision=self.vision)
+                if not ok:
+                    raise ConnectionError(f"Basalt engine failed to start: {msg}")
+                return _post(payload)
+            # KV 池装不下整段上下文（权重/ComfyUI 先占走了显存，池子只剩几百 MiB）：
+            # 逐级减半上下文重启，直到池子装得下；成功一次就把新上下文记住，别反复重启。
+            low = str(e).lower()
+            # 物理内存不够装权重（引擎原文：RAM ran out loading）：降 ctx 没用，直接给结论
+            if "ram ran out" in low or "ran out loading" in low:
+                raise ConnectionError(
+                    "Basalt 装模型时物理内存不够了（引擎报 RAM ran out loading）。"
+                    "这台机器只有 63.5 GB，先停掉/卸载正在跑的视频渲染（或别的 LLM 引擎）再重试；"
+                    "或者换更小的 .basalt 包。") from e
+            if ("do not hold one conversation" in low or "kv pool" in low
+                    or "cells need" in low or "--max-context" in low):
+                ctx_try = int(self.n_ctx or 16384)
+                while ctx_try > 4096:
+                    ctx_try = max(4096, ctx_try // 2)
+                    print(f"[BSAI] Basalt：KV 池装不下 {self.n_ctx} 上下文，降到 {ctx_try} 重启重试")
+                    ok, msg = mgr.ensure_running(model_label=self.pack, ctx=ctx_try,
+                                                 kv=self.kv, vision=self.vision)
+                    if not ok:
+                        raise ConnectionError(f"Basalt engine failed to start: {msg}")
+                    try:
+                        out = _post(payload)
+                    except RuntimeError as e2:
+                        low2 = str(e2).lower()
+                        if ("do not hold one conversation" in low2 or "cells need" in low2
+                                or "--max-context" in low2 or "kv pool" in low2):
+                            continue
+                        raise
+                    self.n_ctx = ctx_try
+                    return out
+                raise
+            raise
+
+    def close(self):
+        try:
+            mgr = self._manager()
+            if mgr is not None:
+                mgr.stop()
+        except Exception as e:
+            print(f"[BSAI] backend close: engine stop failed: {e}")
+
+
+class _BSAI_StrataQ4HTTPBackend:
+    """Mimics the subset of Llama used by BSAI_QwenPromptInference, routed to
+    the local Qwen4-35B-A3B .strata engine (Strata Control, @8086)."""
+
+    def __init__(self, n_ctx=32768, pack=None, tier="Auto", ple="Auto",
+                 use_mtp=True, enable_thinking=False):
+        self.n_ctx = n_ctx
+        self.pack = pack
+        self.tier = tier or "Auto"
+        self.ple = ple or "Auto"
+        self.use_mtp = bool(use_mtp)
+        self.enable_thinking = bool(enable_thinking)
+        self._mgr = None
+        self._warned_images = False
+
+    def _manager(self):
+        if self._mgr is None:
+            self._mgr = _bsai_load_strata_manager().StrataQ4Manager
+        return self._mgr
+
+    @staticmethod
+    def _strip_images(messages):
+        """把 OpenAI 多模态 content 里的图片项去掉，返回 (纯文本 messages, 去掉了几个)。"""
+        drop = 0
+        out = []
+        for m in messages or []:
+            content = (m or {}).get("content")
+            if isinstance(content, list):
+                parts = []
+                for p in content:
+                    if isinstance(p, dict) and p.get("type") in ("image_url", "image", "input_image"):
+                        drop += 1
+                        continue
+                    parts.append(p)
+                m = dict(m)
+                if len(parts) == 1 and parts[0].get("type") == "text":
+                    m["content"] = parts[0].get("text", "")
+                else:
+                    m["content"] = parts
+            out.append(m)
+        return out, drop
+
+    def create_chat_completion(self, messages=None, **kwargs):
+        mgr = self._manager()
+        ok, msg = mgr.ensure_running(model_label=self.pack, tier=self.tier, ple=self.ple,
+                                     ctx=self.n_ctx, use_mtp=self.use_mtp)
+        if not ok:
+            raise ConnectionError(f"Qwen4 Strata engine failed to start: {msg}")
+        import json as _json
+        import socket as _sk, http.client as _hc
+        from urllib.parse import urlparse as _up
+
+        # 0.1.75+ 的 strata-q4-lite 已原生支持视觉（管理器启动时带 --vision/--parallel 1），
+        # 图片必须原样透传；只有引擎明确报「with image input」不支持时才降级成纯文本。
+        base_messages = list(messages or [])
+        text_only_messages, dropped = self._strip_images(list(messages or []))
+
+        payload = {
+            "messages": base_messages,
+            "max_tokens": kwargs.get("max_tokens", 4096),
+            "temperature": kwargs.get("temperature", 0.7),
+            "top_p": kwargs.get("top_p", 0.9),
+            "stream": False,
+        }
+        if kwargs.get("top_k"):
+            payload["top_k"] = kwargs.get("top_k")
+        mids = mgr.models()
+        payload["model"] = mids[0] if mids else "qwen4-35b-a3b-balanced"
+        if not self.enable_thinking:
+            payload["reasoning_effort"] = "none"
+
+        u = _up(mgr.base_url())
+
+        def _post(body_payload):
+            data = _json.dumps(body_payload).encode("utf-8")
+            s = _sk.socket(_sk.AF_INET, _sk.SOCK_STREAM)
+            s.settimeout(1800); s.setblocking(True)
+            s.connect((u.hostname, u.port or 80))
+            try:
+                conn = _hc.HTTPConnection(u.hostname, u.port or 80, timeout=1800)
+                conn.sock = s
+                conn.request("POST", u.path + "/chat/completions", body=data,
+                             headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                raw = resp.read().decode("utf-8", "replace")
+                if resp.status >= 400:
+                    raise RuntimeError(f"Qwen4-Strata HTTP {resp.status}: {raw[:300]}")
+                return _json.loads(raw)
+            finally:
+                s.close()
+
+        try:
+            return _post(payload)
+        except RuntimeError as e:
+            # 老 Control 不认 reasoning_effort：去掉再来一次
+            if "reasoning_effort" in str(e) and "reasoning_effort" in payload:
+                payload.pop("reasoning_effort", None)
+                print("[BSAI] Qwen4 Strata：Control 不认 reasoning_effort，去掉该参数重试")
+                return _post(payload)
+            # 引擎没开视觉（缺 Vision.strata / 旧引擎）时，退回纯文本并只提示一次
+            low = str(e).lower()
+            if dropped and ("without image input" in low or "vision" in low or "image" in low):
+                if not self._warned_images:
+                    self._warned_images = True
+                    print(f"[BSAI] Qwen4 Strata：引擎拒绝图片输入，已去掉 {dropped} 张图、仅用文字继续。"
+                          f"请确认 models/LLM/Qwen4-35B-A3B-Strata 下有 Qwen4-35B-A3B-Vision.strata 且引擎≥0.1.75。")
+                payload["messages"] = text_only_messages
+                return _post(payload)
+            raise
+
+    def close(self):
+        try:
+            mgr = self._manager()
+            if mgr is not None:
+                mgr.stop()
+        except Exception as e:
+            print(f"[BSAI] backend close: engine stop failed: {e}")
 
 
 # BSAI DeepSeek HTTP backend: same Llama-mimicking interface, routed to the
@@ -1237,7 +2007,12 @@ class _BSAI_DeepSeekHTTPBackend:
             s.close()
 
     def close(self):
-        pass
+        try:
+            mgr = self._manager()
+            if mgr is not None:
+                mgr.stop()
+        except Exception as e:
+            print(f"[BSAI] backend close: engine stop failed: {e}")
 
 
 # BSAI Nemotron HTTP backend: same Llama-mimicking interface, routed to the
@@ -1294,7 +2069,12 @@ class _BSAI_NemotronHTTPBackend:
             s.close()
 
     def close(self):
-        pass
+        try:
+            mgr = self._manager()
+            if mgr is not None:
+                mgr.stop()
+        except Exception as e:
+            print(f"[BSAI] backend close: engine stop failed: {e}")
 
 
 def _bsai_decode_console_output(raw):
@@ -1332,13 +2112,18 @@ def _bsai_stop_all_http_engines(except_backend=None):
 
     except_backend = str(except_backend or "")
     targets = [
+        ("BSAI Basalt", getattr(_m, "BasaltManager", None)),
+        ("BSAI Strata Qwen4", getattr(_m, "StrataQ4Manager", None)),
         ("BSAI Strata", _m.StrataManager),
         ("BSAI NInfer", _m.NInferManager),
         ("BSAI Nemotron", _m.NemotronManager),
         ("BSAI Flint", _m.FlintManager),
         ("BSAI DeepSeek", _m.DeepSeekManager),
+        ("BSAI Qwen4", getattr(_m, "Qwen4Manager", None)),
     ]
     for label, mgr in targets:
+        if mgr is None:
+            continue
         if except_backend.startswith(label):
             continue
         try:
@@ -1375,6 +2160,35 @@ def _bsai_stop_all_http_engines(except_backend=None):
             pass
 
 
+def _bsai_release_llm_after_inference():
+    """推理成功后立即释放 LLM 占用的显存与内存，再交还给后续渲染模型。
+
+    背景：HTTP 后端（Strata-Qwen4 / NInfer / Flint / Qwen4 / Basalt /
+    DeepSeek / Nemotron）的引擎是独立子进程，旧版 auto_unload 只调
+    ``model.close()``（空操作）+ 清 ComfyUI 缓存，引擎进程树不退，
+    ~12GB 显存 / ~20GB 内存一直占着，后续视频渲染只能走 block_swap 逐层搬运。
+
+    这里：① 停掉所有本地 HTTP LLM 引擎（manager.stop() 终止进程树，
+    并按端口 taskkill 兜底孤儿）；② 卸载本地 llama.cpp 常驻实例；
+    ③ gc + torch.cuda.empty_cache + ComfyUI 缓存回收。
+    """
+    try:
+        _bsai_stop_all_http_engines()
+    except Exception as e:
+        print(f"[BSAI] release_llm: stop http engines failed: {e}")
+    try:
+        _BSAI_QwenStorage.unload()
+    except Exception as e:
+        print(f"[BSAI] release_llm: storage unload failed: {e}")
+    try:
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        mm.soft_empty_cache()
+    except Exception:
+        pass
+
+
 class BSAI_QwenModelLoader:
     @classmethod
     def INPUT_TYPES(s):
@@ -1389,10 +2203,11 @@ class BSAI_QwenModelLoader:
 
         return {
             "required": {
-                "backend": (["llama.cpp (local GGUF)", "BSAI Strata HTTP (Qwen3.8-Flash-Next @127.0.0.1:8080)", "BSAI Nemotron HTTP (llama.cpp @127.0.0.1:8085)", "BSAI NInfer HTTP (local reverse @127.0.0.1:808x)", "BSAI Flint HTTP (Flint-40B @127.0.0.1:8082)", "BSAI DeepSeek HTTP (DeepSeek-V4.1-Flash @127.0.0.1:8083)"],
+                "backend": (["llama.cpp (local GGUF)", "BSAI Strata HTTP (Qwen3.8-Flash-Next @127.0.0.1:8080)", "BSAI Nemotron HTTP (llama.cpp @127.0.0.1:8085)", "BSAI NInfer HTTP (local reverse @127.0.0.1:808x)", "BSAI Flint HTTP (Flint-40B @127.0.0.1:8082)", "BSAI DeepSeek HTTP (DeepSeek-V4.1-Flash @127.0.0.1:8083)", "BSAI Qwen4 HTTP (Qwen4-35B-A3B @127.0.0.1:8084)", "BSAI Strata Qwen4 HTTP (Qwen4-35B-A3B .strata @127.0.0.1:8086)", "BSAI Basalt HTTP (任选 .basalt 包 · Blackwell 专属 @127.0.0.1:8087)"],
                           {"default": "llama.cpp (local GGUF)",
-                           "tooltip": "Strata(8080)/Nemotron(8085)/NInfer(8081+)/Flint(8082)/DeepSeek(8083) are all local engines; the selected one is started automatically."}),
-                "model_family": (["Qwen3-VL", "Qwen3.5-VL", "Qwen3.6-VL", "Qwen3.8-VL", "Gemma4"], {"default": "Qwen3.8-VL"}),
+                           "tooltip": "Strata(8080)/Nemotron(8085)/NInfer(8081+)/Flint(8082)/DeepSeek(8083)/Qwen4(8084)/Strata-Qwen4(8086)/Basalt(8087) are all local engines; the selected one is started automatically. Qwen4 has two separate backends: 8084 = UD GGUF on llama.cpp, 8086 = Compact/Balanced/Ultra .strata packs on strata-q4-lite. Basalt(8087) is a Blackwell-only (sm_120) Strata fork that reads its own .basalt packs — pick the pack in basalt_pack."}),
+                "model_family": (["Qwen3-VL", "Qwen3.5-VL", "Qwen3.6-VL", "Qwen3.8-VL", "Qwen4-VL", "Gemma4"], {"default": "Qwen3.8-VL",
+                                                                                                                   "tooltip": "Qwen4-VL = Qwen4-35B-A3B 系列（qwen4exp，文本+视觉）。本机 llama.cpp 0.3.38 引擎已原生支持该架构与 mmproj，视觉走通用 MTMD handler；老工作流里存成 Qwen3.8-VL 也能跑，只是不会按 Qwen4 家族取名。"}),
                 "model_file": (model_list, {"tooltip": "Main model file (recommended .gguf) placed in ComfyUI/models/LLM/"}),
                 "mmproj": (mmproj_list, {"default": "None", "tooltip": "Multimodal requires mmproj; for text-only you may select None."}),
                 "enable_thinking": ("BOOLEAN", {"default": False}),
@@ -1412,6 +2227,27 @@ class BSAI_QwenModelLoader:
                 "deepseek_model": (["(Auto — detected build)"] + _bsai_deepseek_model_list(),
                                    {"default": "(Auto — detected build)",
                                     "tooltip": "DeepSeek backend only: which build to load (models/LLM/DeepSeek). Auto detects it from the shard names (IQ2_XXS/IQ2_XS/IQ1_M/UD-Q8_K_XL)."}),
+                "qwen4_model": (["(Auto — first model found)"] + _bsai_qwen4_model_list(),
+                                {"default": "(Auto — first model found)",
+                                 "tooltip": "Qwen4 backend only: which Qwen4 GGUF to load (models/LLM, excludes mmproj). Changing it restarts the Qwen4 llama.cpp engine."}),
+                "strata_q4_model": (["(Auto — first pack found)"] + _bsai_strata_q4_pack_list(),
+                                    {"default": "(Auto — first pack found)",
+                                     "tooltip": "Strata-Qwen4 backend only: which .strata pack folder to load (models/LLM, a folder holding Qwen4-35B-A3B-{Compact,Balanced,Ultra}.strata + PLE gguf)."}),
+                "strata_q4_tier": (["Auto (按显存)", "Compact", "Balanced", "Ultra"],
+                                   {"default": "Auto (按显存)",
+                                    "tooltip": "Strata-Qwen4 backend only: .strata pack tier. Auto = Balanced on a 20 GB+ card, Compact otherwise. Ultra needs a 32 GB card to be fast."}),
+                "strata_q4_ple": (["Auto (Q8_0 优先)", "PLE-Q4 (省内存)", "PLE-Q8_0 (更准)"],
+                                  {"default": "Auto (Q8_0 优先)",
+                                   "tooltip": "Strata-Qwen4 backend only: the PLE lookup table. Q8_0 is more precise but 21.8 GB of RAM; Q4 is 11.5 GB."}),
+                "strata_q4_mtp": (["开（推荐）", "关"], {"default": "开（推荐）",
+                                   "tooltip": "Strata-Qwen4 backend only: MTP draft layer (--mtp MTP.strata --spec 2).实测 1.1–1.6x，小显存可关掉省 VRAM。"}),
+                "basalt_pack": (["(Auto — first pack found)"] + _bsai_basalt_pack_list(),
+                                {"default": "(Auto — first pack found)",
+                                 "tooltip": "Basalt backend only: which *.basalt pack to serve (models/LLM, recursive). Basalt 只读自有 .basalt 包，不读 .gguf/.strata；换包会自动重启 8087。"}),
+                "basalt_kv": (["Auto", "nvfp4", "int8", "k8v4", "fp16", "fp8"], {"default": "Auto",
+                              "tooltip": "Basalt backend only: KV cache 精度。Auto 按家族给默认（Qwen4/Qwen3.x=int8，Gemma=16bit，DeepSeek/ERNIE=fp8）。"}),
+                "basalt_ctx": (["Auto (16384)", "8192", "16384", "32768", "65536", "131072"], {"default": "Auto (16384)",
+                               "tooltip": "Basalt backend only: 上下文长度（engine.max-context）。最长 262144，越大越吃显存。"}),
             }
         }
 
@@ -1420,11 +2256,115 @@ class BSAI_QwenModelLoader:
     FUNCTION = "load"
     CATEGORY = "BSAI"
 
-    def load(self, backend, model_family, model_file, mmproj, enable_thinking, context_length, gpu_layers, strata_quant="Auto (auto)", ninfer_model="(Auto — first model found)", nemotron_model="(Auto — first model found)", flint_model="(Auto — first model found)", deepseek_model="(Auto — detected build)"):
+    @classmethod
+    def VALIDATE_INPUTS(cls, **kwargs):
+        """后端专属的模型下拉允许“从别的机器带过来的旧值”。
+
+        ComfyUI 默认把下拉值严格比对 INPUT_TYPES 的当前列表：模型换了目录、
+        或工作流来自另一台机器时，整个 prompt 会直接 Validation failed，
+        而那个下拉可能还是隐藏的（后端根本不是它），用户完全无从下手。
+        这里放行，由 load() 在真正用到时回退到 Auto 并打印告警。
+        """
+        return True
+
+    def load(self, backend, model_family, model_file, mmproj, enable_thinking, context_length, gpu_layers, strata_quant="Auto (auto)", ninfer_model="(Auto — first model found)", nemotron_model="(Auto — first model found)", flint_model="(Auto — first model found)", deepseek_model="(Auto — detected build)", qwen4_model="(Auto — first model found)", strata_q4_model="(Auto — first pack found)", strata_q4_tier="Auto (按显存)", strata_q4_ple="Auto (Q8_0 优先)", strata_q4_mtp="开（推荐）", basalt_pack="(Auto — first pack found)", basalt_kv="Auto", basalt_ctx="Auto (16384)"):
         # 兼容旧工作流: context_length=-1 (旧版 auto 语义) -> 默认 32768
         ctx = int(context_length)
         if ctx < 1024:
             ctx = 32768
+        # 下拉里已不存在的旧值（文件搬走 / 工作流跨机器）回退到 Auto，
+        # 否则引擎会拿一个不存在的路径去启动，报错还看不出原因。
+        ninfer_model = _bsai_keep_or_auto(ninfer_model, _bsai_ninfer_model_list(), "ninfer_model")
+        nemotron_model = _bsai_keep_or_auto(nemotron_model, _bsai_nemotron_model_list(), "nemotron_model")
+        flint_model = _bsai_keep_or_auto(flint_model, _bsai_flint_model_list(), "flint_model")
+        deepseek_model = _bsai_keep_or_auto(deepseek_model, _bsai_deepseek_model_list(),
+                                            "deepseek_model", auto_label="(Auto — detected build)")
+        qwen4_model = _bsai_keep_or_auto(qwen4_model, _bsai_qwen4_model_list(), "qwen4_model")
+        # --- Basalt (Blackwell sm_120 专属，自有 .basalt 包，port 8087) ---
+        # 也要排在 "BSAI Strata" 之前（"BSAI Basalt" 不会被它 startswith 命中，但保持就近一致）。
+        if str(backend).startswith("BSAI Basalt"):
+            _packs = _bsai_basalt_pack_list()
+            if (basalt_pack and not str(basalt_pack).startswith("(Auto") and _packs
+                    and basalt_pack not in _packs):
+                print(f"[BSAI] basalt_pack '{basalt_pack}' 不在当前列表里，回退 Auto")
+                basalt_pack = "(Auto — first pack found)"
+            ctx_map = {"Auto (16384)": 16384, "8192": 8192, "16384": 16384,
+                       "32768": 32768, "65536": 65536, "131072": 131072}
+            bctx = ctx_map.get(str(basalt_ctx), 16384)
+            bvis = _bsai_basalt_vision_mode()
+            try:
+                _m = _bsai_load_strata_manager()
+                mgr = _m.BasaltManager
+                # 一个包就要十几到几十 GB，先把别的 HTTP 引擎放掉
+                _bsai_stop_all_http_engines(except_backend=backend)
+                ok, msg = mgr.ensure_running(
+                    model_label=None if str(basalt_pack).startswith("(Auto") else basalt_pack,
+                    ctx=bctx,
+                    kv=str(basalt_kv),
+                    vision=bvis,
+                )
+                if not ok:
+                    raise RuntimeError(f"Basalt 引擎启动失败: {msg}")
+                print(f"[BSAI] Basalt: {msg}")
+            except Exception as e:
+                raise RuntimeError(
+                    "Basalt 后端不可用："
+                    f"{type(e).__name__}: {e}\n"
+                    "需要：① 一张 Blackwell(sm_120) 显卡；② engines/basalt-0.7.1/"
+                    "（bin/basalt.exe + serve/ + python venv）；③ models/LLM 下有 *.basalt 包"
+                    "（HF jesdga/*-Basalt，.gguf/.strata 都不能直接喂给 Basalt）。"
+                )
+            return (_BSAI_BasaltHTTPBackend(n_ctx=bctx,
+                                            pack=None if str(basalt_pack).startswith("(Auto") else basalt_pack,
+                                            kv=str(basalt_kv),
+                                            vision=bvis,
+                                            enable_thinking=bool(enable_thinking)),)
+        # --- Strata Qwen4 (.strata packs on strata-q4-lite, port 8086) ---
+        # 注意：必须排在 "BSAI Strata" 之前，否则会被 8080 那条 startswith 吃掉。
+        if str(backend).startswith("BSAI Strata Qwen4"):
+            _packs = _bsai_strata_q4_pack_list()
+            if strata_q4_model and not str(strata_q4_model).startswith("(Auto") and _packs \
+                    and strata_q4_model not in _packs:
+                print(f"[BSAI] strata_q4_model '{strata_q4_model}' 不在当前列表里，回退 Auto")
+                strata_q4_model = "(Auto — first pack found)"
+            tier_map = {"Auto (按显存)": "Auto", "Compact": "Compact",
+                        "Balanced": "Balanced", "Ultra": "Ultra", "Auto": "Auto"}
+            ple_map = {"Auto (Q8_0 优先)": "Auto", "PLE-Q4 (省内存)": "Q4",
+                       "PLE-Q8_0 (更准)": "Q8_0", "Q4": "Q4", "Q8_0": "Q8_0"}
+            try:
+                _m = _bsai_load_strata_manager()
+                mgr = _m.StrataQ4Manager
+                # 22.6 GB 的 Balanced 档跟 8084 GGUF 抢显存，先把别的 HTTP 引擎放掉
+                _bsai_stop_all_http_engines(except_backend=backend)
+                info = mgr.pack_info(mgr.resolve_pack(strata_q4_model
+                                                     if not str(strata_q4_model).startswith("(Auto") else None))
+                if info.get("missing"):
+                    print(f"[BSAI] Qwen4 Strata pack 还没齐: {'；'.join(info['missing'])}"
+                          + (f"（下载中: {info['downloading'][:3]}）" if info.get("downloading") else ""))
+                ok, msg = mgr.ensure_running(
+                    model_label=None if str(strata_q4_model).startswith("(Auto") else strata_q4_model,
+                    tier=tier_map.get(str(strata_q4_tier), "Auto"),
+                    ple=ple_map.get(str(strata_q4_ple), "Auto"),
+                    ctx=ctx,
+                    use_mtp=(str(strata_q4_mtp) != "关"),
+                )
+                if not ok:
+                    raise RuntimeError(f"Qwen4 Strata 引擎启动失败: {msg}")
+                print(f"[BSAI] Qwen4 Strata: {msg}")
+            except Exception as e:
+                raise RuntimeError(
+                    "Qwen4 Strata (.strata) 后端不可用："
+                    f"{type(e).__name__}: {e}\n"
+                    "需要：① models/LLM 下有 Compact/Balanced/Ultra.strata + PLE 表 + tokenizer/；"
+                    "② Strata Control 0.1.75+（serve/server.py 认得 q4s）；"
+                    "③ strata-q4-lite.exe（0.1.74，Strata 0.2.26 的 q4_lite 组件）。"
+                )
+            return (_BSAI_StrataQ4HTTPBackend(n_ctx=ctx,
+                                             pack=None if str(strata_q4_model).startswith("(Auto") else strata_q4_model,
+                                             tier=tier_map.get(str(strata_q4_tier), "Auto"),
+                                             ple=ple_map.get(str(strata_q4_ple), "Auto"),
+                                             use_mtp=(str(strata_q4_mtp) != "关"),
+                                             enable_thinking=bool(enable_thinking)),)
         # --- Auto-unload: stop all other HTTP engines before starting the selected
         # one, so switching models/backends frees VRAM without restarting ComfyUI.
         _bsai_stop_all_http_engines(except_backend=backend)
@@ -1552,10 +2492,27 @@ class BSAI_QwenModelLoader:
                       "且 DeepSeek GGUF 分片已下载到 models/LLM/DeepSeek/")
             return (_BSAI_DeepSeekHTTPBackend(n_ctx=ctx, deepseek_build=deepseek_model, enable_thinking=enable_thinking),)
 
+        # --- Qwen4 HTTP backend: 本地 llama.cpp 引擎（b12977+，MTP 开启）---
+        if str(backend).startswith("BSAI Qwen4"):
+            try:
+                _m = _bsai_load_strata_manager()
+                _q4 = None if str(qwen4_model).startswith("(Auto") else str(qwen4_model)
+                ok, msg = _m.Qwen4Manager.ensure_running(model_path=_q4, n_ctx=ctx)
+                if not ok:
+                    raise RuntimeError(f"Qwen4 engine failed to start: {msg}")
+                print(f"[BSAI] Qwen4 service ready @{_m.Qwen4Manager.base_url()} "
+                      f"(MTP {'on' if _m.Qwen4Manager.spec_flags() else 'off'})")
+            except Exception as e:
+                print(f"[BSAI] Auto-start Qwen4 failed: {e}")
+                print("[BSAI] 请确认 BSAI-llama.cpp 的引擎已升级到 b12977+（支持 qwen4exp），"
+                      "且 Qwen4-35B-A3B Q4_K_S 分片在 models/LLM/UD-Q4_K_S/")
+            return (_BSAI_Qwen4HTTPBackend(n_ctx=ctx, qwen4_model=qwen4_model,
+                                           enable_thinking=enable_thinking),)
+
         if model_file is None or str(model_file).startswith("(place models") or str(model_file).startswith("（请把模型放到"):
             raise RuntimeError("No model file found. Please place the model in ComfyUI/models/LLM/ and restart.")
 
-        if model_family in ("Qwen3-VL", "Qwen3.5-VL", "Qwen3.6-VL", "Qwen3.8-VL", "Gemma4"):
+        if model_family in ("Qwen3-VL", "Qwen3.5-VL", "Qwen3.6-VL", "Qwen3.8-VL", "Qwen4-VL", "Gemma4"):
             # "无" 为旧版哨兵标签：兼容老工作流 JSON 保存值
             if str(mmproj) in ("None", "无"):
                 raise RuntimeError(
@@ -1592,6 +2549,8 @@ class BSAI_QwenPromptInference:
                 "presence_penalty": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 2.0, "step": 0.01}),
                 "seed": ("INT", {"default": 0, "min": 0, "max": 0xffffffffffffffff, "step": 1}),
                 "auto_unload": ("BOOLEAN", {"default": True, "tooltip": "Immediately release LLM VRAM (~16GB) after inference to avoid OOM for later models. Disable when chaining multiple nodes on the same model."}),
+                # 放在最后：widgets_values 是按位置存的，插在中间会让老工作流的参数错位
+                "output_style": (BSAI_OUTPUT_STYLES, {"default": "精简完整（推荐）", "tooltip": "输出风格：精简完整=只留可执行信息但条目一条不漏（长分镜/多段脚本首选）；极简要点=更狠的压缩；不加约束=沿用系统提示词原样。"}),
             }
         }
 
@@ -1600,20 +2559,22 @@ class BSAI_QwenPromptInference:
     FUNCTION = "run"
     CATEGORY = "BSAI"
 
-    def run(self, qwen_model, text, system_prompt, max_tokens, temperature, top_p, top_k, repeat_penalty, frequency_penalty, presence_penalty, seed, auto_unload):
+    def run(self, qwen_model, text, system_prompt, max_tokens, temperature, top_p, top_k, repeat_penalty, frequency_penalty, presence_penalty, seed, auto_unload, output_style="精简完整（推荐）"):
         llm = qwen_model
 
         if not hasattr(llm, 'create_chat_completion'):
             raise TypeError(f"Invalid model input: expected a Llama model object but got {type(llm).__name__}. Please check the workflow wiring and connect the 'qwen_model' input to the correct model loader output.")
 
         messages = []
-        system_text = (system_prompt or "").strip()
+        system_text = _bsai_apply_output_style(system_prompt, output_style)
         if system_text:
             messages.append({"role": "system", "content": system_text})
 
         prompt_text = (text or "").strip()
         if not prompt_text:
             raise ValueError("Input text must not be empty.")
+        prompt_text = _bsai_style_user_hint(output_style, prompt_text)
+        prompt_text = _bsai_style_prefix(output_style) + prompt_text
 
         messages.append({"role": "user", "content": prompt_text})
 
@@ -1678,8 +2639,11 @@ class BSAI_QwenPromptInference:
         if text is None:
             text = ""
 
+        if str(output_style or "").strip() in ("精简完整（推荐）", "极简要点"):
+            text = _bsai_enforce_asset_index(text)
+
         if auto_unload:
-            _BSAI_QwenStorage.unload()
+            _bsai_release_llm_after_inference()
 
         return (text.lstrip().removeprefix(": ").strip(),)
 
@@ -2093,6 +3057,8 @@ class BSAI_QwenMultimodalInference:
                 "audio_mode": (s.AUDIO_MODE_OPTIONS, {"default": "Local ASR transcription", "tooltip": "Local ASR: transcribes audio with Whisper large-v3 into subtitle text injected into prompt (works with all models). Native audio: sends audio as input_audio directly to backend (Qwen2.5-Omni etc.)."}),
                 "whisper_device": (s.WHISPER_DEVICE_OPTIONS, {"default": "Auto (Intel XPU preferred)", "tooltip": "ASR device: Auto prefers idle Intel iGPU for the resident worker; GPU runs fp16 on CUDA (fastest, ~3GB VRAM); CPU fallback."}),
                 "whisper_language": (s.WHISPER_LANGUAGE_OPTIONS, {"default": "Chinese (zh)", "tooltip": "ASR language: forcing zh for Chinese content reduces language-misdetection hallucination in long intros; Auto lets Whisper decide."}),
+                # 放在最后：widgets_values 是按位置存的，插在中间会让老工作流的参数错位
+                "output_style": (BSAI_OUTPUT_STYLES, {"default": "精简完整（推荐）", "tooltip": "输出风格：精简完整=只留可执行信息但条目一条不漏（长分镜/多段脚本首选）；极简要点=更狠的压缩；不加约束=沿用系统提示词原样。"}),
             },
             "optional": {
                 "image_1": ("IMAGE",),
@@ -2114,7 +3080,7 @@ class BSAI_QwenMultimodalInference:
     FUNCTION = "run"
     CATEGORY = "BSAI"
 
-    def run(self, qwen_model, text, system_prompt, max_tokens, temperature, top_p, top_k, repeat_penalty, frequency_penalty, presence_penalty, seed, auto_unload, video_max_frames, audio_mode, whisper_device, whisper_language="Chinese (zh)", image_1=None, image_2=None, image_3=None, image_4=None, image_5=None, video_1=None, video_2=None, video_3=None, audio_1=None, audio_2=None, audio_3=None):
+    def run(self, qwen_model, text, system_prompt, max_tokens, temperature, top_p, top_k, repeat_penalty, frequency_penalty, presence_penalty, seed, auto_unload, video_max_frames, audio_mode, whisper_device, whisper_language="Chinese (zh)", output_style="精简完整（推荐）", image_1=None, image_2=None, image_3=None, image_4=None, image_5=None, video_1=None, video_2=None, video_3=None, audio_1=None, audio_2=None, audio_3=None):
         # Legacy Chinese dropdown values → English (backward compat for old workflows)
         _audio_map = self.LEGACY_AUDIO_MODE
         _dev_map = self.LEGACY_WHISPER_DEVICE
@@ -2194,6 +3160,8 @@ class BSAI_QwenMultimodalInference:
         if not prompt_text and not content_items:
             raise ValueError("Input text and all image/video inputs cannot be empty at the same time.")
         if prompt_text:
+            prompt_text = _bsai_style_user_hint(output_style, prompt_text)
+            prompt_text = _bsai_style_prefix(output_style) + prompt_text
             content_items.insert(0, {"type": "text", "text": prompt_text})
 
         # All HTTP backends need local file:// image URLs converted to base64
@@ -2250,7 +3218,7 @@ class BSAI_QwenMultimodalInference:
             content_items = converted
 
         messages = []
-        system_text = (system_prompt or "").strip()
+        system_text = _bsai_apply_output_style(system_prompt, output_style)
         if system_text:
             messages.append({"role": "system", "content": system_text})
 
@@ -2330,8 +3298,11 @@ class BSAI_QwenMultimodalInference:
         if text is None:
             text = ""
 
+        if str(output_style or "").strip() in ("精简完整（推荐）", "极简要点"):
+            text = _bsai_enforce_asset_index(text)
+
         if auto_unload:
-            _BSAI_QwenStorage.unload()
+            _bsai_release_llm_after_inference()
 
         return (text.lstrip().removeprefix(": ").strip(),)
 
@@ -2347,7 +3318,7 @@ class BSAI_QwenUnloadModel:
     CATEGORY = "BSAI"
 
     def run(self, any_input):
-        _BSAI_QwenStorage.unload()
+        _bsai_release_llm_after_inference()
         return (any_input,)
 
 
