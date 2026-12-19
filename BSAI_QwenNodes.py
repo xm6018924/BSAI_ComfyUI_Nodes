@@ -775,6 +775,40 @@ def _bsai_deepseek_model_list():
         return []
 
 
+# DeepSeek-V4.1-Flash 系权重在 llama.cpp 进程内是不可推理的（2026-12-19 实测）：
+#   deepseek41 = 6 分片主干，engram 表在与分片配套的独立文件里，缺片直接
+#                "llama_model_loader: failed to load GGUF split"；
+#   dflash     = DSpark 投机解码 draft 头，llama.cpp 要求 ctx_other（必须挂主模型
+#                context），而 llama.py 的 draft_model 只是 token 预测 callable，
+#                没有 ctx_other 入口 → "dflash requires ctx_other to be set"；
+#   engram     = 记忆表，本身不是可推理模型。
+# 这些文件一律转给 8083 的 strata-dsv41 引擎（pack + expert-profile 流式加载），
+# 这样在 llama.cpp 下拉里选到它们也能正常出结果，而不是抛一句看不懂的 ValueError。
+_BSAI_DEEPSEEK_GGUF_ARCHS = ("deepseek41", "dflash", "engram")
+
+
+def _bsai_deepseek_build_for_file(model_file):
+    """从所选 DeepSeek 权重路径推断 8083 引擎的 build 标签；推不出返回 None（=Auto）。
+
+    1214 的权重都在 models/LLM/DeepSeek/dsv41-1214/ 下（路径带 1214）；
+    1017 的是 ...-1017-....gguf 与 deepseek-v4.1-flash-shared/ 下的 engram / dspark。
+    标签本身按 list_builds() 的现存量反推——1214 是否可见由 pack_ready 决定，
+    pack 没打好时这里自然回落到 1017，交给引擎自己做默认选择。
+    """
+    text = str(model_file or "").replace("\\", "/").lower()
+    try:
+        builds = [str(b) for b in _bsai_deepseek_model_list()]
+    except Exception:
+        builds = []
+    newer = [b for b in builds if "1214" in b.lower()]
+    older = [b for b in builds if "1214" not in b.lower()]
+    if "1214" in text:
+        return newer[0] if newer else None
+    if "1017" in text:
+        return older[0] if older else None
+    return newer[0] if newer else (older[0] if older else None)
+
+
 def _bsai_load_strata_manager():
     """Load strata_manager.py ONCE per process and share it process-wide.
 
@@ -2208,7 +2242,7 @@ class BSAI_QwenModelLoader:
                            "tooltip": "Strata(8080)/Nemotron(8085)/NInfer(8081+)/Flint(8082)/DeepSeek(8083)/Qwen4(8084)/Strata-Qwen4(8086)/Basalt(8087) are all local engines; the selected one is started automatically. Qwen4 has two separate backends: 8084 = UD GGUF on llama.cpp, 8086 = Compact/Balanced/Ultra .strata packs on strata-q4-lite. Basalt(8087) is a Blackwell-only (sm_120) Strata fork that reads its own .basalt packs — pick the pack in basalt_pack."}),
                 "model_family": (["Qwen3-VL", "Qwen3.5-VL", "Qwen3.6-VL", "Qwen3.8-VL", "Qwen4-VL", "Gemma4"], {"default": "Qwen3.8-VL",
                                                                                                                    "tooltip": "Qwen4-VL = Qwen4-35B-A3B 系列（qwen4exp，文本+视觉）。本机 llama.cpp 0.3.38 引擎已原生支持该架构与 mmproj，视觉走通用 MTMD handler；老工作流里存成 Qwen3.8-VL 也能跑，只是不会按 Qwen4 家族取名。"}),
-                "model_file": (model_list, {"tooltip": "Main model file (recommended .gguf) placed in ComfyUI/models/LLM/"}),
+                "model_file": (model_list, {"tooltip": "Main model file (recommended .gguf) placed in ComfyUI/models/LLM/. DeepSeek-V4.1 系权重（arch=deepseek41/dflash/engram）在 llama.cpp 模式下会自动转由 8083 的 DeepSeek 引擎推理，下拉里可直接选。"}),
                 "mmproj": (mmproj_list, {"default": "None", "tooltip": "Multimodal requires mmproj; for text-only you may select None."}),
                 "enable_thinking": ("BOOLEAN", {"default": False}),
                 "context_length": ("INT", {"default": 32768, "min": -1, "max": 327680, "step": 256,
@@ -2511,6 +2545,36 @@ class BSAI_QwenModelLoader:
 
         if model_file is None or str(model_file).startswith("(place models") or str(model_file).startswith("（请把模型放到"):
             raise RuntimeError("No model file found. Please place the model in ComfyUI/models/LLM/ and restart.")
+
+        # --- llama.cpp 模式下误选 DeepSeek-V4.1 系权重：自动转 8083 引擎 ---
+        # 详见文件上方 _BSAI_DEEPSEEK_GGUF_ARCHS 的原因说明。这里只做两件事：
+        # ① 用 GGUF 头里的 arch 判类型（只读前几 KB，有缓存，不碰权重）；
+        # ② 交给 DeepSeekManager 推理，日志把"为什么不是 llama.cpp 在跑"说清楚。
+        _llm_abs = os.path.join(folder_paths.models_dir, "LLM", str(model_file))
+        _arch = _bsai_gguf_architecture(_llm_abs) if os.path.exists(_llm_abs) else ""
+        if _arch in _BSAI_DEEPSEEK_GGUF_ARCHS:
+            _build = _bsai_deepseek_build_for_file(model_file)
+            _kind = {"deepseek41": "DeepSeek-V4.1 主干权重",
+                     "dflash": "DSpark 投机解码 draft 头",
+                     "engram": "engram 记忆表"}.get(_arch, _arch)
+            print(f"[BSAI QwenLoader] '{model_file}' 是 {_kind}（GGUF arch={_arch}），"
+                  "llama.cpp 进程内无法推理；已自动转 DeepSeek 引擎(8083) 推理，"
+                  f"build={_build or '(Auto — detected build)'}。")
+            try:
+                _m = _bsai_load_strata_manager()
+                ok, msg = _m.DeepSeekManager.ensure_running(model_build=_build)
+                if not ok:
+                    raise RuntimeError(f"DeepSeek engine failed to start: {msg}")
+                print(f"[BSAI] DeepSeek service ready @{_m.DeepSeekManager.base_url()}")
+            except Exception as e:
+                raise RuntimeError(
+                    f"'{model_file}' 属于 DeepSeek-V4.1 系（GGUF arch={_arch}），"
+                    "只能由 8083 的 DeepSeek 引擎推理，但引擎启动失败：\n"
+                    f"{e}\n"
+                    "排查：models/LLM/DeepSeek 下的权重与 pack 是否就绪；"
+                    "日志见 BSAI-LLM-Strata/deepseek-1214-engine.log")
+            return (_BSAI_DeepSeekHTTPBackend(n_ctx=ctx, deepseek_build=_build,
+                                              enable_thinking=enable_thinking),)
 
         if model_family in ("Qwen3-VL", "Qwen3.5-VL", "Qwen3.6-VL", "Qwen3.8-VL", "Qwen4-VL", "Gemma4"):
             # "无" 为旧版哨兵标签：兼容老工作流 JSON 保存值
