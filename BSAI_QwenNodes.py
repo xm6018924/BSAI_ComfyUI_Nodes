@@ -2049,6 +2049,67 @@ class _BSAI_DeepSeekHTTPBackend:
             print(f"[BSAI] backend close: engine stop failed: {e}")
 
 
+# BSAI Glimmer HTTP backend: same Llama-mimicking interface, routed to the
+# local Meta Muse-Glimmer 1.5 30B engine (Strata strata-glimmer @127.0.0.1:8089),
+# auto-started by GlimmerManager inside BSAI-LLM-Strata/strata_manager.py.
+# ---------------------------------------------------------------------------
+class _BSAI_GlimmerHTTPBackend:
+    """Mimics the subset of Llama used by BSAI_QwenPromptInference, routed to
+    the local Muse-Glimmer 1.5 30B engine (Strata, OpenAI-compatible @8089)."""
+
+    def __init__(self, n_ctx=32768, enable_thinking=False):
+        self.n_ctx = n_ctx
+        self.enable_thinking = bool(enable_thinking)
+        self._mgr = None
+
+    def _manager(self):
+        if self._mgr is None:
+            self._mgr = _bsai_load_strata_manager().GlimmerManager
+        return self._mgr
+
+    def create_chat_completion(self, messages=None, **kwargs):
+        mgr = self._manager()
+        ok, msg = mgr.ensure_running()
+        if not ok:
+            raise ConnectionError(f"Glimmer engine failed to start: {msg}")
+        import json as _json
+        import socket as _sk, http.client as _hc
+        from urllib.parse import urlparse as _up
+
+        max_tokens_val = kwargs.get("max_tokens", 8192)
+        payload = {
+            "messages": messages or [],
+            "max_tokens": max_tokens_val,
+            "temperature": kwargs.get("temperature", 0.7),
+            "top_p": kwargs.get("top_p", 0.9),
+            "stream": False,
+        }
+        mids = mgr.models()
+        payload["model"] = mids[0] if mids else "muse-glimmer"
+        data = _json.dumps(payload).encode("utf-8")
+        u = _up(mgr.base_url())
+
+        s = _sk.socket(_sk.AF_INET, _sk.SOCK_STREAM)
+        s.settimeout(600); s.setblocking(True)
+        s.connect((u.hostname, u.port or 80))
+        try:
+            conn = _hc.HTTPConnection(u.hostname, u.port or 80, timeout=600)
+            conn.sock = s
+            conn.request("POST", u.path + "/chat/completions", body=data,
+                         headers={"Content-Type": "application/json"})
+            return _json.loads(conn.getresponse().read().decode("utf-8", "replace"))
+        finally:
+            s.close()
+
+    def close(self):
+        try:
+            mgr = self._manager()
+            if mgr is not None:
+                mgr.stop()
+        except Exception as e:
+            print(f"[BSAI] backend close: engine stop failed: {e}")
+
+
 # BSAI Nemotron HTTP backend: same Llama-mimicking interface, routed to the
 # local Nemotron 3.5 Bolt (llama.cpp @127.0.0.1:8085), auto-started by
 # NemotronManager inside BSAI-LLM-Strata/strata_manager.py.
@@ -2153,6 +2214,7 @@ def _bsai_stop_all_http_engines(except_backend=None):
         ("BSAI Nemotron", _m.NemotronManager),
         ("BSAI Flint", _m.FlintManager),
         ("BSAI DeepSeek", _m.DeepSeekManager),
+        ("BSAI Glimmer", getattr(_m, "GlimmerManager", None)),
         ("BSAI Qwen4", getattr(_m, "Qwen4Manager", None)),
     ]
     for label, mgr in targets:
@@ -2237,9 +2299,9 @@ class BSAI_QwenModelLoader:
 
         return {
             "required": {
-                "backend": (["llama.cpp (local GGUF)", "BSAI Strata HTTP (Qwen3.8-Flash-Next @127.0.0.1:8080)", "BSAI Nemotron HTTP (llama.cpp @127.0.0.1:8085)", "BSAI NInfer HTTP (local reverse @127.0.0.1:808x)", "BSAI Flint HTTP (Flint-40B @127.0.0.1:8082)", "BSAI DeepSeek HTTP (DeepSeek-V4.1-Flash @127.0.0.1:8083)", "BSAI Qwen4 HTTP (Qwen4-35B-A3B @127.0.0.1:8084)", "BSAI Strata Qwen4 HTTP (Qwen4-35B-A3B .strata @127.0.0.1:8086)", "BSAI Basalt HTTP (任选 .basalt 包 · Blackwell 专属 @127.0.0.1:8087)"],
+                "backend": (["llama.cpp (local GGUF)", "BSAI Strata HTTP (Qwen3.8-Flash-Next @127.0.0.1:8080)", "BSAI Nemotron HTTP (llama.cpp @127.0.0.1:8085)", "BSAI NInfer HTTP (local reverse @127.0.0.1:808x)", "BSAI Flint HTTP (Flint-40B @127.0.0.1:8082)", "BSAI DeepSeek HTTP (DeepSeek-V4.1-Flash @127.0.0.1:8083)", "BSAI Glimmer HTTP (Meta Muse-Glimmer 1.5 30B @127.0.0.1:8089)", "BSAI Qwen4 HTTP (Qwen4-35B-A3B @127.0.0.1:8084)", "BSAI Strata Qwen4 HTTP (Qwen4-35B-A3B .strata @127.0.0.1:8086)", "BSAI Basalt HTTP (任选 .basalt 包 · Blackwell 专属 @127.0.0.1:8087)"],
                           {"default": "llama.cpp (local GGUF)",
-                           "tooltip": "Strata(8080)/Nemotron(8085)/NInfer(8081+)/Flint(8082)/DeepSeek(8083)/Qwen4(8084)/Strata-Qwen4(8086)/Basalt(8087) are all local engines; the selected one is started automatically. Qwen4 has two separate backends: 8084 = UD GGUF on llama.cpp, 8086 = Compact/Balanced/Ultra .strata packs on strata-q4-lite. Basalt(8087) is a Blackwell-only (sm_120) Strata fork that reads its own .basalt packs — pick the pack in basalt_pack."}),
+                           "tooltip": "Strata(8080)/Nemotron(8085)/NInfer(8081+)/Flint(8082)/DeepSeek(8083)/Glimmer(8089)/Qwen4(8084)/Strata-Qwen4(8086)/Basalt(8087) are all local engines; the selected one is started automatically. Qwen4 has two separate backends: 8084 = UD GGUF on llama.cpp, 8086 = Compact/Balanced/Ultra .strata packs on strata-q4-lite. Basalt(8087) is a Blackwell-only (sm_120) Strata fork that reads its own .basalt packs — pick the pack in basalt_pack. Glimmer(8089) is the Meta Muse-Glimmer 1.5 30B multimodal model (GGUF + mmproj vision + DFlash-2 draft)."}),
                 "model_family": (["Qwen3-VL", "Qwen3.5-VL", "Qwen3.6-VL", "Qwen3.8-VL", "Qwen4-VL", "Gemma4"], {"default": "Qwen3.8-VL",
                                                                                                                    "tooltip": "Qwen4-VL = Qwen4-35B-A3B 系列（qwen4exp，文本+视觉）。本机 llama.cpp 0.3.38 引擎已原生支持该架构与 mmproj，视觉走通用 MTMD handler；老工作流里存成 Qwen3.8-VL 也能跑，只是不会按 Qwen4 家族取名。"}),
                 "model_file": (model_list, {"tooltip": "Main model file (recommended .gguf) placed in ComfyUI/models/LLM/. DeepSeek-V4.1 系权重（arch=deepseek41/dflash/engram）在 llama.cpp 模式下会自动转由 8083 的 DeepSeek 引擎推理，下拉里可直接选。"}),
@@ -2525,6 +2587,20 @@ class BSAI_QwenModelLoader:
                 print("[BSAI] 请确认 Strata runtime 已安装 (先跑一次 Qwen3.8-Flash-Next 后端), "
                       "且 DeepSeek GGUF 分片已下载到 models/LLM/DeepSeek/")
             return (_BSAI_DeepSeekHTTPBackend(n_ctx=ctx, deepseek_build=deepseek_model, enable_thinking=enable_thinking),)
+
+        # --- Glimmer HTTP backend: talk to the local Muse-Glimmer 1.5 30B Strata engine ---
+        if str(backend).startswith("BSAI Glimmer"):
+            try:
+                _m = _bsai_load_strata_manager()
+                ok, msg = _m.GlimmerManager.ensure_running()
+                if not ok:
+                    raise RuntimeError(f"Glimmer engine failed to start: {msg}")
+                print(f"[BSAI] Glimmer service ready @{_m.GlimmerManager.base_url()}")
+            except Exception as e:
+                print(f"[BSAI] Auto-start Glimmer failed: {e}")
+                print("[BSAI] 请确认 Strata runtime 已安装 (先跑一次 Qwen3.8-Flash-Next 后端), "
+                      "且 Muse-Glimmer 主模型 GGUF / mmproj / dflash 侧车已下载到 models/LLM/glimmer/")
+            return (_BSAI_GlimmerHTTPBackend(n_ctx=ctx, enable_thinking=enable_thinking),)
 
         # --- Qwen4 HTTP backend: 本地 llama.cpp 引擎（b12977+，MTP 开启）---
         if str(backend).startswith("BSAI Qwen4"):
@@ -3234,7 +3310,7 @@ class BSAI_QwenMultimodalInference:
         # image content items and keep only text to avoid server errors.
         _HTTP_BACKENDS = (_BSAI_StrataHTTPBackend, _BSAI_NInferHTTPBackend,
                           _BSAI_FlintHTTPBackend, _BSAI_NemotronHTTPBackend,
-                          _BSAI_DeepSeekHTTPBackend)
+                          _BSAI_DeepSeekHTTPBackend, _BSAI_GlimmerHTTPBackend)
         _TEXT_ONLY_BACKENDS = (_BSAI_FlintHTTPBackend, _BSAI_NemotronHTTPBackend)
 
         def _bsai_is_http_backend(model):

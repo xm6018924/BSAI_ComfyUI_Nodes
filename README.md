@@ -80,6 +80,14 @@ Qwen4-35B-A3B 的 `.strata` 三档（Compact / Balanced / Ultra）跑的不是 l
 并拉起 Control；端口上已有别人拉起的服务就只借用、绝不杀（`_adopted` 语义）。
 0.1.74 引擎还不读图：节点端遇到 `image_url` 会自动剥图降级为纯文本并打一行日志。
 
+**`BSAI Glimmer HTTP (...@127.0.0.1:8089)`：Meta Muse-Glimmer 1.5 30B 后端（2026-12-24 新增）**
+
+Meta Muse-Glimmer 1.5 30B（dense 多模态，Apache-2.0）跑在独立引擎 `strata-glimmer.exe` 上，HTTP 由
+Strata Control 的 `serve/server.py --config <run_config.json>` 提供，OpenAI 兼容口在 8089。权重放
+`models/LLM/glimmer/`：主模型 GGUF + `mmproj-*` 视觉侧车 + `dflash-*` 投机解码草稿侧车。首次启用时
+`GlimmerManager` 经 control bundle 的 `setup.py` 生成 `strata-glimmer-gsq-rco-iq3_s.json` 并拉起引擎；
+端口上已有别人拉起的服务就只借用、绝不杀。该后端无额外模型控件（自动探测目录里的主模型），支持读图（mmproj 视觉）。
+
 **`BSAI Basalt HTTP (...@127.0.0.1:8087)`：Blackwell 专属引擎（2026-12-07 新增）**
 
 Basalt 0.7.1 是 Strata 的 fork，只吃**自有 `.basalt` 打包**（不是 `.gguf`，也不是 `.strata`），
