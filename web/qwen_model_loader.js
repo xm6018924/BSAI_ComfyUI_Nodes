@@ -21,6 +21,9 @@ const BACKEND_WIDGET_GROUPS = {
   "BSAI Flint HTTP (Flint-40B @127.0.0.1:8082)": COMMON_WIDGETS.concat(["flint_model"]),
   "BSAI DeepSeek HTTP (DeepSeek-V4.1-Flash @127.0.0.1:8083)": COMMON_WIDGETS.concat(["deepseek_model"]),
   "BSAI Glimmer HTTP (Meta Muse-Glimmer 1.5 30B @127.0.0.1:8089)": COMMON_WIDGETS,
+  "BSAI Glimmer NSFW HTTP (Muse-Glimmer 1.5 30B 最开放版 CHiPS-Abliterated @127.0.0.1:8089)": COMMON_WIDGETS,
+  "BSAI Hy4 HTTP (腾讯 Hy4.1-Flash 220B-A12B @127.0.0.1:8090)": COMMON_WIDGETS,
+  "BSAI NemoChonk HTTP (Mistral 5 Nano 95B-A7B @127.0.0.1:8091)": COMMON_WIDGETS,
   "BSAI Qwen4 HTTP (Qwen4-35B-A3B @127.0.0.1:8084)": COMMON_WIDGETS.concat(["qwen4_model"]),
   "BSAI Strata Qwen4 HTTP (Qwen4-35B-A3B .strata @127.0.0.1:8086)": COMMON_WIDGETS.concat([
     "strata_q4_model", "strata_q4_tier", "strata_q4_ple", "strata_q4_mtp",

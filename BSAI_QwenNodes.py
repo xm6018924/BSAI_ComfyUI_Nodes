@@ -2055,11 +2055,16 @@ class _BSAI_DeepSeekHTTPBackend:
 # ---------------------------------------------------------------------------
 class _BSAI_GlimmerHTTPBackend:
     """Mimics the subset of Llama used by BSAI_QwenPromptInference, routed to
-    the local Muse-Glimmer 1.5 30B engine (Strata, OpenAI-compatible @8089)."""
+    the local Muse-Glimmer 1.5 30B engine (Strata, OpenAI-compatible @8089).
 
-    def __init__(self, n_ctx=32768, enable_thinking=False):
+    tier="glimmer" 是标准 Meta 对齐档；tier="glimmer-nsfw" 是最开放版
+    （CHiPS-Abliterated）——同一颗引擎同一端口，由 GlimmerManager 互斥切换。
+    """
+
+    def __init__(self, n_ctx=32768, enable_thinking=False, tier="glimmer"):
         self.n_ctx = n_ctx
         self.enable_thinking = bool(enable_thinking)
+        self.tier = tier or "glimmer"
         self._mgr = None
 
     def _manager(self):
@@ -2069,7 +2074,7 @@ class _BSAI_GlimmerHTTPBackend:
 
     def create_chat_completion(self, messages=None, **kwargs):
         mgr = self._manager()
-        ok, msg = mgr.ensure_running()
+        ok, msg = mgr.ensure_running(tier=self.tier)
         if not ok:
             raise ConnectionError(f"Glimmer engine failed to start: {msg}")
         import json as _json
@@ -2108,6 +2113,86 @@ class _BSAI_GlimmerHTTPBackend:
                 mgr.stop()
         except Exception as e:
             print(f"[BSAI] backend close: engine stop failed: {e}")
+
+
+# BSAI shape-tier HTTP backends: Hy4.1-Flash (8090) / NemoChonk (8091)
+# ---------------------------------------------------------------------------
+class _BSAI_ShapeTierHTTPBackend:
+    """Llama 兼容外壳，转给本机形状引擎（OpenAI 兼容 /v1）。
+
+    Strata 0.2.43/0.2.44 新增的两档（腾讯 Hy4.1-Flash、Mistral 5 Nano NemoChonk）
+    在管理器里是同一种「形状档」，这里共用一套请求实现，子类只声明 MANAGER_NAME。
+    """
+
+    MANAGER_NAME = ""
+    LABEL = ""
+    DEFAULT_MODEL_ID = ""
+
+    def __init__(self, n_ctx=32768, enable_thinking=False):
+        self.n_ctx = n_ctx
+        self.enable_thinking = bool(enable_thinking)
+        self._mgr = None
+
+    def _manager(self):
+        if self._mgr is None:
+            self._mgr = getattr(_bsai_load_strata_manager(), self.MANAGER_NAME)
+        return self._mgr
+
+    def create_chat_completion(self, messages=None, **kwargs):
+        mgr = self._manager()
+        ok, msg = mgr.ensure_running()
+        if not ok:
+            raise ConnectionError(f"{self.LABEL} engine failed to start: {msg}")
+        import json as _json
+        import socket as _sk, http.client as _hc
+        from urllib.parse import urlparse as _up
+
+        payload = {
+            "messages": messages or [],
+            "max_tokens": kwargs.get("max_tokens", 8192),
+            "temperature": kwargs.get("temperature", 0.7),
+            "top_p": kwargs.get("top_p", 0.9),
+            "stream": False,
+        }
+        mids = mgr.models()
+        payload["model"] = mids[0] if mids else self.DEFAULT_MODEL_ID
+        data = _json.dumps(payload).encode("utf-8")
+        u = _up(mgr.base_url())
+
+        s = _sk.socket(_sk.AF_INET, _sk.SOCK_STREAM)
+        s.settimeout(600); s.setblocking(True)
+        s.connect((u.hostname, u.port or 80))
+        try:
+            conn = _hc.HTTPConnection(u.hostname, u.port or 80, timeout=600)
+            conn.sock = s
+            conn.request("POST", u.path + "/chat/completions", body=data,
+                         headers={"Content-Type": "application/json",
+                                  "Authorization": "Bearer strata"})
+            return _json.loads(conn.getresponse().read().decode("utf-8", "replace"))
+        finally:
+            s.close()
+
+    def close(self):
+        try:
+            mgr = self._manager()
+            if mgr is not None:
+                mgr.stop()
+        except Exception as e:
+            print(f"[BSAI] backend close: engine stop failed: {e}")
+
+
+class _BSAI_Hy4HTTPBackend(_BSAI_ShapeTierHTTPBackend):
+    """腾讯 Hy4.1-Flash 220B-A12B（strata-hy4 @127.0.0.1:8090）。"""
+    MANAGER_NAME = "Hy4Manager"
+    LABEL = "Hy4.1-Flash"
+    DEFAULT_MODEL_ID = "Hy4.1-Flash"
+
+
+class _BSAI_NemoChonkHTTPBackend(_BSAI_ShapeTierHTTPBackend):
+    """Mistral 5 Nano NemoChonk-95B-A7B（strata-nemochonk @127.0.0.1:8091）。"""
+    MANAGER_NAME = "NemoChonkManager"
+    LABEL = "NemoChonk"
+    DEFAULT_MODEL_ID = "NemoChonk-Nano-95B-A7B"
 
 
 # BSAI Nemotron HTTP backend: same Llama-mimicking interface, routed to the
@@ -2215,6 +2300,8 @@ def _bsai_stop_all_http_engines(except_backend=None):
         ("BSAI Flint", _m.FlintManager),
         ("BSAI DeepSeek", _m.DeepSeekManager),
         ("BSAI Glimmer", getattr(_m, "GlimmerManager", None)),
+        ("BSAI Hy4", getattr(_m, "Hy4Manager", None)),
+        ("BSAI NemoChonk", getattr(_m, "NemoChonkManager", None)),
         ("BSAI Qwen4", getattr(_m, "Qwen4Manager", None)),
     ]
     for label, mgr in targets:
@@ -2299,9 +2386,9 @@ class BSAI_QwenModelLoader:
 
         return {
             "required": {
-                "backend": (["llama.cpp (local GGUF)", "BSAI Strata HTTP (Qwen3.8-Flash-Next @127.0.0.1:8080)", "BSAI Nemotron HTTP (llama.cpp @127.0.0.1:8085)", "BSAI NInfer HTTP (local reverse @127.0.0.1:808x)", "BSAI Flint HTTP (Flint-40B @127.0.0.1:8082)", "BSAI DeepSeek HTTP (DeepSeek-V4.1-Flash @127.0.0.1:8083)", "BSAI Glimmer HTTP (Meta Muse-Glimmer 1.5 30B @127.0.0.1:8089)", "BSAI Qwen4 HTTP (Qwen4-35B-A3B @127.0.0.1:8084)", "BSAI Strata Qwen4 HTTP (Qwen4-35B-A3B .strata @127.0.0.1:8086)", "BSAI Basalt HTTP (任选 .basalt 包 · Blackwell 专属 @127.0.0.1:8087)"],
+                "backend": (["llama.cpp (local GGUF)", "BSAI Strata HTTP (Qwen3.8-Flash-Next @127.0.0.1:8080)", "BSAI Nemotron HTTP (llama.cpp @127.0.0.1:8085)", "BSAI NInfer HTTP (local reverse @127.0.0.1:808x)", "BSAI Flint HTTP (Flint-40B @127.0.0.1:8082)", "BSAI DeepSeek HTTP (DeepSeek-V4.1-Flash @127.0.0.1:8083)", "BSAI Glimmer HTTP (Meta Muse-Glimmer 1.5 30B @127.0.0.1:8089)", "BSAI Glimmer NSFW HTTP (Muse-Glimmer 1.5 30B 最开放版 CHiPS-Abliterated @127.0.0.1:8089)", "BSAI Hy4 HTTP (腾讯 Hy4.1-Flash 220B-A12B @127.0.0.1:8090)", "BSAI NemoChonk HTTP (Mistral 5 Nano 95B-A7B @127.0.0.1:8091)", "BSAI Qwen4 HTTP (Qwen4-35B-A3B @127.0.0.1:8084)", "BSAI Strata Qwen4 HTTP (Qwen4-35B-A3B .strata @127.0.0.1:8086)", "BSAI Basalt HTTP (任选 .basalt 包 · Blackwell 专属 @127.0.0.1:8087)"],
                           {"default": "llama.cpp (local GGUF)",
-                           "tooltip": "Strata(8080)/Nemotron(8085)/NInfer(8081+)/Flint(8082)/DeepSeek(8083)/Glimmer(8089)/Qwen4(8084)/Strata-Qwen4(8086)/Basalt(8087) are all local engines; the selected one is started automatically. Qwen4 has two separate backends: 8084 = UD GGUF on llama.cpp, 8086 = Compact/Balanced/Ultra .strata packs on strata-q4-lite. Basalt(8087) is a Blackwell-only (sm_120) Strata fork that reads its own .basalt packs — pick the pack in basalt_pack. Glimmer(8089) is the Meta Muse-Glimmer 1.5 30B multimodal model (GGUF + mmproj vision + DFlash-2 draft)."}),
+                           "tooltip": "Strata(8080)/Nemotron(8085)/NInfer(8081+)/Flint(8082)/DeepSeek(8083)/Glimmer(8089)/Qwen4(8084)/Strata-Qwen4(8086)/Basalt(8087) are all local engines; the selected one is started automatically. Qwen4 has two separate backends: 8084 = UD GGUF on llama.cpp, 8086 = Compact/Balanced/Ultra .strata packs on strata-q4-lite. Basalt(8087) is a Blackwell-only (sm_120) Strata fork that reads its own .basalt packs — pick the pack in basalt_pack. Glimmer(8089) is the Meta Muse-Glimmer 1.5 30B multimodal model (GGUF + mmproj vision + DFlash-2 draft). Glimmer NSFW(8089) is the same engine running the CHiPS-Abliterated uncensored build (models/LLM/Muse-Glimmer-1.5-30B NSFW); the two Glimmer tiers are mutually exclusive on 8089 — picking one stops the other. Hy4(8090) is Tencent Hy4.1-Flash 220B-A12B (.strata SQ builds + Engram + Vision). NemoChonk(8091) is Mistral 5 Nano NemoChonk-95B-A7B (.strata Ultra/Compact + DMTP-5 + Vision)."}),
                 "model_family": (["Qwen3-VL", "Qwen3.5-VL", "Qwen3.6-VL", "Qwen3.8-VL", "Qwen4-VL", "Gemma4"], {"default": "Qwen3.8-VL",
                                                                                                                    "tooltip": "Qwen4-VL = Qwen4-35B-A3B 系列（qwen4exp，文本+视觉）。本机 llama.cpp 0.3.38 引擎已原生支持该架构与 mmproj，视觉走通用 MTMD handler；老工作流里存成 Qwen3.8-VL 也能跑，只是不会按 Qwen4 家族取名。"}),
                 "model_file": (model_list, {"tooltip": "Main model file (recommended .gguf) placed in ComfyUI/models/LLM/. DeepSeek-V4.1 系权重（arch=deepseek41/dflash/engram）在 llama.cpp 模式下会自动转由 8083 的 DeepSeek 引擎推理，下拉里可直接选。"}),
@@ -2588,11 +2675,28 @@ class BSAI_QwenModelLoader:
                       "且 DeepSeek GGUF 分片已下载到 models/LLM/DeepSeek/")
             return (_BSAI_DeepSeekHTTPBackend(n_ctx=ctx, deepseek_build=deepseek_model, enable_thinking=enable_thinking),)
 
+        # --- Glimmer NSFW（CHiPS-Abliterated 最开放版）：同一颗引擎 @8089，互斥切换 ---
+        # 必须放在标准档判断之前：前缀带 "BSAI Glimmer" 会被上面的 startswith 先吃掉。
+        if str(backend).startswith("BSAI Glimmer NSFW"):
+            try:
+                _m = _bsai_load_strata_manager()
+                ok, msg = _m.GlimmerManager.ensure_running(tier="glimmer-nsfw")
+                if not ok:
+                    raise RuntimeError(f"Glimmer NSFW engine failed to start: {msg}")
+                print(f"[BSAI] Glimmer NSFW service ready @{_m.GlimmerManager.base_url()}")
+            except Exception as e:
+                print(f"[BSAI] Auto-start Glimmer NSFW failed: {e}")
+                print("[BSAI] 请确认 Strata runtime 已安装 (先跑一次 Qwen3.8-Flash-Next 后端), "
+                      "且 CHiPS-Abliterated 主模型 + mmproj / dflash 侧车已下载到 "
+                      "models/LLM/Muse-Glimmer-1.5-30B NSFW/")
+            return (_BSAI_GlimmerHTTPBackend(n_ctx=ctx, enable_thinking=enable_thinking,
+                                            tier="glimmer-nsfw"),)
+
         # --- Glimmer HTTP backend: talk to the local Muse-Glimmer 1.5 30B Strata engine ---
         if str(backend).startswith("BSAI Glimmer"):
             try:
                 _m = _bsai_load_strata_manager()
-                ok, msg = _m.GlimmerManager.ensure_running()
+                ok, msg = _m.GlimmerManager.ensure_running(tier="glimmer")
                 if not ok:
                     raise RuntimeError(f"Glimmer engine failed to start: {msg}")
                 print(f"[BSAI] Glimmer service ready @{_m.GlimmerManager.base_url()}")
@@ -2600,7 +2704,32 @@ class BSAI_QwenModelLoader:
                 print(f"[BSAI] Auto-start Glimmer failed: {e}")
                 print("[BSAI] 请确认 Strata runtime 已安装 (先跑一次 Qwen3.8-Flash-Next 后端), "
                       "且 Muse-Glimmer 主模型 GGUF / mmproj / dflash 侧车已下载到 models/LLM/glimmer/")
-            return (_BSAI_GlimmerHTTPBackend(n_ctx=ctx, enable_thinking=enable_thinking),)
+            return (_BSAI_GlimmerHTTPBackend(n_ctx=ctx, enable_thinking=enable_thinking,
+                                            tier="glimmer"),)
+
+        # --- Hy4.1-Flash / NemoChonk：Strata 0.2.43 / 0.2.44 新增的两条形状档 ---
+        # 两者都是 .strata 主包 + 侧车（Engram/Vision、DMTP-5/Vision），由管理器按本机
+        # models/LLM/<家族>/ 扫到的 build 生成配置并拉起 8090 / 8091。
+        for _prefix, _mgr_name, _cls, _label, _dir, _need in (
+            ("BSAI Hy4", "Hy4Manager", _BSAI_Hy4HTTPBackend,
+             "Hy4.1-Flash", "Hy4.1-Flash",
+             "Hy4-Flash-SQ-64.strata + Hy4-Flash-Engram-Q8.strata + Hy4-Flash-Vision.strata + tokenizer.json"),
+            ("BSAI NemoChonk", "NemoChonkManager", _BSAI_NemoChonkHTTPBackend,
+             "NemoChonk", "NemoChonk",
+             "NemoChonk-Nano-95B-A7B-Ultra.strata + DMTP5 + Vision 侧车 + tokenizer/"),
+        ):
+            if not str(backend).startswith(_prefix):
+                continue
+            try:
+                _m = _bsai_load_strata_manager()
+                ok, msg = getattr(_m, _mgr_name).ensure_running()
+                if not ok:
+                    raise RuntimeError(f"{_label} engine failed to start: {msg}")
+                print(f"[BSAI] {_label} service ready @{getattr(_m, _mgr_name).base_url()}")
+            except Exception as e:
+                print(f"[BSAI] Auto-start {_label} failed: {e}")
+                print(f"[BSAI] 请确认 Strata runtime 已安装，且 {_need} 已下载到 models/LLM/{_dir}/")
+            return (_cls(n_ctx=ctx, enable_thinking=enable_thinking),)
 
         # --- Qwen4 HTTP backend: 本地 llama.cpp 引擎（b12977+，MTP 开启）---
         if str(backend).startswith("BSAI Qwen4"):
@@ -3310,7 +3439,8 @@ class BSAI_QwenMultimodalInference:
         # image content items and keep only text to avoid server errors.
         _HTTP_BACKENDS = (_BSAI_StrataHTTPBackend, _BSAI_NInferHTTPBackend,
                           _BSAI_FlintHTTPBackend, _BSAI_NemotronHTTPBackend,
-                          _BSAI_DeepSeekHTTPBackend, _BSAI_GlimmerHTTPBackend)
+                          _BSAI_DeepSeekHTTPBackend, _BSAI_GlimmerHTTPBackend,
+                     _BSAI_Hy4HTTPBackend, _BSAI_NemoChonkHTTPBackend)
         _TEXT_ONLY_BACKENDS = (_BSAI_FlintHTTPBackend, _BSAI_NemotronHTTPBackend)
 
         def _bsai_is_http_backend(model):
